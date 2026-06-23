@@ -1,0 +1,16 @@
+# Caddy als TLS-terminierender Reverse-Proxy vor modo.
+#
+# Lokale Entwicklung (HTTP auf :80, kein Zertifikat):
+:80 {
+	reverse_proxy modo:8080
+}
+
+# Produktiv mit automatischem HTTPS — die obige `:80`-Site auskommentieren und
+# stattdessen die echte Domain eintragen:
+#
+# chat.example.com {
+# 	reverse_proxy modo:8080
+# }
+#
+# Caddy leitet WebSocket-Upgrades (/api/v1/ws) transparent weiter — es ist keine
+# zusätzliche Konfiguration nötig.

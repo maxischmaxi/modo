@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/domain",
+    "crates/storage-sqlite",
+    "crates/broker",
+    "crates/server",
+    "crates/client-core",
+    "crates/client-ui",
+    "crates/client-platform",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.94"
+license = "AGPL-3.0-or-later"
+repository = "https://example.com/modo"
+
+[workspace.dependencies]
+# --- shared protocol / serialization ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+
+# --- error handling ---
+thiserror = "2"
+anyhow = "1"
+
+# --- logging ---
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# --- async runtime / web (server side) ---
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+async-trait = "0.1"
+futures-util = "0.3"
+
+# --- server persistence ---
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+
+# --- server auth / crypto ---
+argon2 = "0.5"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+
+# --- server realtime fan-out ---
+dashmap = "6"
+
+# --- client networking ---
+tokio-tungstenite = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
+crossbeam-channel = "0.5"
+
+# --- client local cache ---
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# --- client rendering (SDL3) ---
+sdl3 = "0.14"
+
+# --- client platform integration ---
+directories = "5"
+keyring = "3"
+
+# --- internal crates ---
+modo-protocol = { path = "crates/protocol" }
+modo-domain = { path = "crates/domain" }
+modo-storage-sqlite = { path = "crates/storage-sqlite" }
+modo-broker = { path = "crates/broker" }
+modo-client-core = { path = "crates/client-core" }
+modo-client-ui = { path = "crates/client-ui" }
+modo-client-platform = { path = "crates/client-platform" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

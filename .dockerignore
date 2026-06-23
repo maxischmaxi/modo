@@ -1,0 +1,11 @@
+target/
+.git/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+**/*.swp
+.env
+.env.*
+.idea/
+.vscode/

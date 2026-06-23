@@ -1,0 +1,41 @@
+# Selbst-Hosting-Setup: modo-Server hinter Caddy (automatisches HTTPS).
+#
+# Schnellstart (lokal, ohne Domain):
+#   docker compose up --build
+#   -> Caddy lauscht auf :80 und proxyt auf den Server (siehe Caddyfile).
+#
+# Produktiv: in der Caddyfile die echte Domain eintragen; Caddy holt dann
+# automatisch ein Let's-Encrypt-Zertifikat (Ports 80+443 müssen erreichbar sein).
+
+services:
+  modo:
+    build: .
+    image: modo:latest
+    environment:
+      MODO_BIND: 0.0.0.0:8080
+      MODO_DATA_DIR: /data
+      MODO_PUBLIC_URL: ${MODO_PUBLIC_URL:-http://localhost}
+      MODO_LOG: ${MODO_LOG:-info}
+    volumes:
+      - modo-data:/data
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    depends_on:
+      - modo
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  modo-data:
+  caddy-data:
+  caddy-config:
