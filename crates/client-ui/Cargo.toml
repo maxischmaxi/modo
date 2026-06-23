@@ -1,0 +1,16 @@
+[package]
+name = "modo-client-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+modo-client-core = { workspace = true }
+tracing = { workspace = true }
+# Nutzt das system-installierte SDL3 via pkg-config (libsdl3, 3.4.x).
+sdl3 = { workspace = true, features = ["use-pkg-config"] }
+# Textlayout/Shaping/Emoji/Font-Fallback. Auf 0.16 gepinnt (stabile, bekannte API).
+cosmic-text = "0.16"
+# Atlas-Packer für den Glyph-Cache.
+etagere = "0.3"
