@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 modo-client-ui = { workspace = true }
 modo-client-core = { workspace = true }
+modo-client-platform = { workspace = true }
 modo-protocol = { workspace = true }
+modo-markup = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

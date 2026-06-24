@@ -16,8 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use modo_domain::{
-    Channel, ChannelRepo, DomainError, Message, MessageRepo, Millis, NewChannel, NewMessage,
-    NewSession, NewUser, Session, SessionRepo, Store, User, UserRepo,
+    Channel, ChannelMember, ChannelRepo, DomainError, Message, MessageRepo, Millis, NewChannel,
+    NewMessage, NewServerSettings, NewSession, NewUser, ServerSettings, Session, SessionRepo,
+    SettingsRepo, Store, User, UserRepo,
 };
 use modo_protocol::{ChannelId, MessageId, SessionId, UserId};
 use sqlx::sqlite::{
@@ -98,6 +99,7 @@ fn user_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<User, DomainError> {
         username: row.try_get("username").map_err(backend)?,
         display_name: row.try_get("display_name").map_err(backend)?,
         password_hash: row.try_get("password_hash").map_err(backend)?,
+        role: row.try_get("role").map_err(backend)?,
         created_at: row.try_get("created_at").map_err(backend)?,
         updated_at: row.try_get("updated_at").map_err(backend)?,
     })
@@ -159,7 +161,12 @@ fn message_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Message, DomainErro
     })
 }
 
-const USER_COLS: &str = "id, email, username, display_name, password_hash, created_at, updated_at";
+const USER_COLS: &str =
+    "id, email, username, display_name, password_hash, role, created_at, updated_at";
+/// Wie [`USER_COLS`], aber `u.`-qualifiziert für Joins, in denen eine andere
+/// Tabelle ein gleichnamiges `role` mitbringt (z. B. `channel_members`).
+const USER_COLS_U: &str =
+    "u.id, u.email, u.username, u.display_name, u.password_hash, u.role, u.created_at, u.updated_at";
 const SESSION_COLS: &str = "id, user_id, access_token_hash, refresh_token_hash, created_at, \
      last_used_at, access_expires_at, refresh_expires_at, revoked_at";
 const CHANNEL_COLS: &str = "id, name, topic, is_private, kind, created_by, created_at, last_seq";
@@ -173,8 +180,8 @@ impl UserRepo for SqliteStore {
         let now = now_millis();
 
         let result = sqlx::query(
-            "INSERT INTO users (id, email, username, display_name, password_hash, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            "INSERT INTO users (id, email, username, display_name, password_hash, role, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'member', ?6, ?6)",
         )
         .bind(id.to_string())
         .bind(&new.email)
@@ -200,6 +207,7 @@ impl UserRepo for SqliteStore {
             username: new.username,
             display_name: new.display_name,
             password_hash: new.password_hash,
+            role: "member".to_string(),
             created_at: now,
             updated_at: now,
         })
@@ -224,6 +232,16 @@ impl UserRepo for SqliteStore {
         .await
         .map_err(backend)?;
         row.as_ref().map(user_from_row).transpose()
+    }
+
+    async fn list_users(&self) -> Result<Vec<User>, DomainError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {USER_COLS} FROM users ORDER BY username COLLATE NOCASE"
+        ))
+        .fetch_all(&self.reader)
+        .await
+        .map_err(backend)?;
+        rows.iter().map(user_from_row).collect()
     }
 }
 
@@ -385,8 +403,28 @@ impl ChannelRepo for SqliteStore {
     async fn list_public_channels(&self) -> Result<Vec<Channel>, DomainError> {
         let rows = sqlx::query(&format!(
             "SELECT {CHANNEL_COLS} FROM channels \
-             WHERE kind = 'channel' AND archived_at IS NULL ORDER BY name COLLATE NOCASE"
+             WHERE kind = 'channel' AND is_private = 0 AND archived_at IS NULL \
+             ORDER BY name COLLATE NOCASE"
         ))
+        .fetch_all(&self.reader)
+        .await
+        .map_err(backend)?;
+        rows.iter().map(channel_from_row).collect()
+    }
+
+    async fn list_channels_for_user(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Channel>, DomainError> {
+        // `c.`-Qualifizierung, weil `channel_members` u. a. `joined_at` mitbringt;
+        // die selektierten Channel-Spalten kollidieren aber nicht.
+        let rows = sqlx::query(&format!(
+            "SELECT {CHANNEL_COLS} FROM channels c \
+             JOIN channel_members m ON m.channel_id = c.id \
+             WHERE m.user_id = ?1 AND c.kind = 'channel' AND c.archived_at IS NULL \
+             ORDER BY c.name COLLATE NOCASE"
+        ))
+        .bind(user_id.to_string())
         .fetch_all(&self.reader)
         .await
         .map_err(backend)?;
@@ -412,6 +450,63 @@ impl ChannelRepo for SqliteStore {
         .await
         .map_err(backend)?;
         Ok(())
+    }
+
+    async fn remove_member(
+        &self,
+        channel_id: ChannelId,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        sqlx::query("DELETE FROM channel_members WHERE channel_id = ?1 AND user_id = ?2")
+            .bind(channel_id.to_string())
+            .bind(user_id.to_string())
+            .execute(&self.writer)
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn list_members(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Vec<ChannelMember>, DomainError> {
+        // `m.role`/`m.joined_at` werden umbenannt, damit `user_from_row` die
+        // Workspace-Felder (inkl. `u.role`) unverändert lesen kann.
+        let rows = sqlx::query(&format!(
+            "SELECT {USER_COLS_U}, m.role AS channel_role, m.joined_at AS member_joined_at \
+             FROM channel_members m JOIN users u ON u.id = m.user_id \
+             WHERE m.channel_id = ?1 ORDER BY u.username COLLATE NOCASE"
+        ))
+        .bind(channel_id.to_string())
+        .fetch_all(&self.reader)
+        .await
+        .map_err(backend)?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(ChannelMember {
+                    user: user_from_row(row)?,
+                    role: row.try_get("channel_role").map_err(backend)?,
+                    joined_at: row.try_get("member_joined_at").map_err(backend)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn is_member(
+        &self,
+        channel_id: ChannelId,
+        user_id: UserId,
+    ) -> Result<bool, DomainError> {
+        let row = sqlx::query(
+            "SELECT 1 FROM channel_members WHERE channel_id = ?1 AND user_id = ?2 LIMIT 1",
+        )
+        .bind(channel_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_optional(&self.reader)
+        .await
+        .map_err(backend)?;
+        Ok(row.is_some())
     }
 }
 
@@ -573,6 +668,91 @@ impl MessageRepo for SqliteStore {
         .await
         .map_err(backend)?;
         rows.iter().map(message_from_row).collect()
+    }
+}
+
+#[async_trait]
+impl SettingsRepo for SqliteStore {
+    async fn get_settings(&self) -> Result<Option<ServerSettings>, DomainError> {
+        let row = sqlx::query(
+            "SELECT server_name, registration_open, setup_completed_at \
+             FROM server_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.reader)
+        .await
+        .map_err(backend)?;
+
+        let Some(row) = row else { return Ok(None) };
+        let registration_open: i64 = row.try_get("registration_open").map_err(backend)?;
+        Ok(Some(ServerSettings {
+            server_name: row.try_get("server_name").map_err(backend)?,
+            registration_open: registration_open != 0,
+            setup_completed_at: row.try_get("setup_completed_at").map_err(backend)?,
+        }))
+    }
+
+    async fn initialize_server(
+        &self,
+        admin: NewUser,
+        settings: NewServerSettings,
+    ) -> Result<User, DomainError> {
+        let id = UserId::generate();
+        let now = now_millis();
+
+        let mut tx = self.writer.begin().await.map_err(backend)?;
+
+        // Admin-Account anlegen.
+        let user_res = sqlx::query(
+            "INSERT INTO users (id, email, username, display_name, password_hash, role, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'admin', ?6, ?6)",
+        )
+        .bind(id.to_string())
+        .bind(&admin.email)
+        .bind(&admin.username)
+        .bind(&admin.display_name)
+        .bind(&admin.password_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(sqlx::Error::Database(db)) = &user_res {
+            if db.is_unique_violation() {
+                return Err(DomainError::Conflict(
+                    "Email oder Benutzername bereits vergeben".into(),
+                ));
+            }
+        }
+        user_res.map_err(backend)?;
+
+        // Server-Einstellungen anlegen (id = 1 erzwingt Einmaligkeit).
+        let settings_res = sqlx::query(
+            "INSERT INTO server_settings (id, server_name, registration_open, setup_completed_at) \
+             VALUES (1, ?1, ?2, ?3)",
+        )
+        .bind(&settings.server_name)
+        .bind(i64::from(settings.registration_open))
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(sqlx::Error::Database(db)) = &settings_res {
+            if db.is_unique_violation() {
+                // tx wird beim Drop zurückgerollt.
+                return Err(DomainError::Conflict("Server ist bereits eingerichtet".into()));
+            }
+        }
+        settings_res.map_err(backend)?;
+
+        tx.commit().await.map_err(backend)?;
+
+        Ok(User {
+            id,
+            email: admin.email,
+            username: admin.username,
+            display_name: admin.display_name,
+            password_hash: admin.password_hash,
+            role: "admin".to_string(),
+            created_at: now,
+            updated_at: now,
+        })
     }
 }
 

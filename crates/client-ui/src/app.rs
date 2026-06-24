@@ -6,6 +6,9 @@ use crate::render::Renderer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Enter,
+    /// Leertaste — Aktivierungstaste für fokussierte Nicht-Text-Widgets
+    /// (z. B. Checkboxen). Textfelder ignorieren sie und nutzen den Text `" "`.
+    Space,
     Backspace,
     Delete,
     Left,
@@ -16,6 +19,8 @@ pub enum Key {
     End,
     Tab,
     Escape,
+    /// Alles markieren (Strg+A) — für den mehrzeiligen Composer.
+    SelectAll,
 }
 
 /// Ein Tastendruck samt Modifikatoren.

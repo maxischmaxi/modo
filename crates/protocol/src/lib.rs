@@ -12,8 +12,8 @@ pub mod message;
 pub mod rest;
 
 pub use dto::{
-    AttachmentDto, ChannelDto, ChannelKind, MessageDto, Millis, PresenceStatus, ReactionDto,
-    UserDto,
+    AttachmentDto, ChannelDto, ChannelKind, ChannelMemberDto, MessageDto, Millis, PresenceStatus,
+    ReactionDto, UserDto, UserRole,
 };
 pub use error::ErrorCode;
 pub use ids::{AttachmentId, ChannelId, MessageId, SessionId, UserId};

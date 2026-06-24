@@ -10,6 +10,17 @@ use crate::ids::{AttachmentId, ChannelId, MessageId, UserId};
 /// Zeitstempel als Unix-Millisekunden (UTC).
 pub type Millis = i64;
 
+/// Rolle eines Nutzers im Server-Workspace.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+    /// Normaler Nutzer.
+    #[default]
+    Member,
+    /// Administrator (erster, per Ersteinrichtung angelegter Account).
+    Admin,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserDto {
     pub id: UserId,
@@ -18,6 +29,9 @@ pub struct UserDto {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_file_id: Option<AttachmentId>,
+    /// Rolle des Nutzers (Default `member` für Vorwärtskompatibilität).
+    #[serde(default)]
+    pub role: UserRole,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +50,15 @@ pub struct ChannelDto {
     pub kind: ChannelKind,
     pub is_private: bool,
     pub created_at: Millis,
+}
+
+/// Ein Mitglied eines Channels: der Nutzer plus seine **Channel-Rolle**
+/// (`"owner"` | `"member"`), getrennt von der Workspace-Rolle in [`UserDto`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelMemberDto {
+    pub user: UserDto,
+    /// Rolle innerhalb des Channels: `"owner"` oder `"member"`.
+    pub role: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

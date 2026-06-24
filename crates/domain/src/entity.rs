@@ -16,8 +16,18 @@ pub struct User {
     pub display_name: Option<String>,
     /// argon2id-PHC-String. Verlässt niemals die API-Schicht.
     pub password_hash: String,
+    /// Rolle: `"member"` (Default) oder `"admin"` (erster Account per Ersteinrichtung).
+    pub role: String,
     pub created_at: Millis,
     pub updated_at: Millis,
+}
+
+impl User {
+    /// Ob der Nutzer Administrator ist.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
 }
 
 /// Daten zum Anlegen eines Benutzers.
@@ -70,4 +80,21 @@ pub struct NewSession {
     pub refresh_token_hash: String,
     pub access_expires_at: Millis,
     pub refresh_expires_at: Millis,
+}
+
+/// Server-weite Einstellungen, einmalig bei der Ersteinrichtung gesetzt.
+///
+/// Die Existenz dieses Datensatzes markiert die abgeschlossene Einrichtung.
+#[derive(Debug, Clone)]
+pub struct ServerSettings {
+    pub server_name: String,
+    pub registration_open: bool,
+    pub setup_completed_at: Millis,
+}
+
+/// Daten zum Anlegen der Server-Einstellungen (Ersteinrichtung).
+#[derive(Debug, Clone)]
+pub struct NewServerSettings {
+    pub server_name: String,
+    pub registration_open: bool,
 }

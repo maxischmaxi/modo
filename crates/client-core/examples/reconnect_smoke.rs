@@ -41,6 +41,7 @@ fn main() {
                     core.dispatch(Command::SendMessage {
                         channel_id,
                         body: format!("ping #{connects}"),
+                        client_msg_id: uuid::Uuid::now_v7(),
                     });
                 }
                 CoreEvent::Disconnected => println!("DISCONNECTED"),

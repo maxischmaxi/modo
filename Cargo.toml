@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/protocol",
+    "crates/markup",
     "crates/domain",
     "crates/storage-sqlite",
     "crates/broker",
@@ -70,6 +71,7 @@ keyring = "3"
 
 # --- internal crates ---
 modo-protocol = { path = "crates/protocol" }
+modo-markup = { path = "crates/markup" }
 modo-domain = { path = "crates/domain" }
 modo-storage-sqlite = { path = "crates/storage-sqlite" }
 modo-broker = { path = "crates/broker" }

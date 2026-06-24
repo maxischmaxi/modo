@@ -48,13 +48,14 @@ fn main() {
                     channels = true;
                     core.dispatch(Command::OpenChannel(channel_id));
                 }
-                CoreEvent::History { messages, .. } => {
+                CoreEvent::ChannelMessages { messages, .. } => {
                     println!("History geladen: {} Nachricht(en)", messages.len());
                     history = true;
                     if !sent {
                         core.dispatch(Command::SendMessage {
                             channel_id,
                             body: "Hallo vom Core 🦀".to_string(),
+                            client_msg_id: uuid::Uuid::now_v7(),
                         });
                         sent = true;
                     }

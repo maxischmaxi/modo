@@ -82,6 +82,15 @@ impl<'tc> GlyphAtlas<'tc> {
         &mut self.texture
     }
 
+    /// Leert den Atlas (Eintrags-Map + Belegung). Der Texturinhalt bleibt stehen,
+    /// wird aber von neu allozierten Glyphen überschrieben. Wird beim Wechsel der
+    /// Schriftfamilie aufgerufen, damit veralteter Glyph-Speicher freigegeben wird.
+    pub fn clear(&mut self) {
+        self.glyphs.clear();
+        self.allocator = AtlasAllocator::new(size2(ATLAS_SIZE as i32, ATLAS_SIZE as i32));
+        self.full_warned = false;
+    }
+
     /// Liefert den Atlas-Eintrag für einen Glyphen, rasterisiert ihn bei Bedarf
     /// und lädt ihn in die Textur hoch.
     pub fn get_or_insert(

@@ -10,7 +10,9 @@ pub mod entity;
 pub mod error;
 pub mod repo;
 
-pub use chat::{Channel, Message, NewChannel, NewMessage};
-pub use entity::{Millis, NewSession, NewUser, Session, User};
+pub use chat::{Channel, ChannelMember, Message, NewChannel, NewMessage};
+pub use entity::{
+    Millis, NewServerSettings, NewSession, NewUser, ServerSettings, Session, User,
+};
 pub use error::DomainError;
-pub use repo::{ChannelRepo, MessageRepo, SessionRepo, Store, UserRepo};
+pub use repo::{ChannelRepo, MessageRepo, SessionRepo, SettingsRepo, Store, UserRepo};

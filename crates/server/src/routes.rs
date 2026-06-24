@@ -3,9 +3,11 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use modo_domain::{NewSession, NewUser, User};
-use modo_protocol::rest::{LoginRequest, RefreshRequest, RegisterRequest, TokenResponse};
-use modo_protocol::UserDto;
+use modo_domain::{NewChannel, NewServerSettings, NewSession, NewUser, User};
+use modo_protocol::rest::{
+    LoginRequest, RefreshRequest, RegisterRequest, ServerInfo, SetupRequest, TokenResponse,
+};
+use modo_protocol::{UserDto, PROTOCOL_VERSION};
 use modo_storage_sqlite::now_millis;
 
 use crate::auth::{generate_token, hash_password, hash_token, verify_password};
@@ -15,6 +17,32 @@ use crate::AppState;
 
 const MIN_PASSWORD_LEN: usize = 8;
 const MAX_PASSWORD_LEN: usize = 256;
+
+/// Name des automatisch angelegten Standard-Channels (jeder Workspace hat ihn,
+/// neue Mitglieder treten ihm beim Registrieren bei — analog zu Slacks #general).
+const DEFAULT_CHANNEL: &str = "general";
+
+/// Fügt `user_id` best-effort dem Standard-Channel hinzu (Fehler sind nicht fatal:
+/// die Registrierung/Einrichtung gilt trotzdem als erfolgreich).
+async fn join_default_channel(state: &AppState, user_id: modo_protocol::UserId) {
+    match state.store.list_public_channels().await {
+        Ok(channels) => {
+            if let Some(general) = channels
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(DEFAULT_CHANNEL))
+            {
+                if let Err(e) = state
+                    .store
+                    .add_member(general.id, user_id, "member", now_millis())
+                    .await
+                {
+                    tracing::warn!(error = %e, "Beitritt zum Standard-Channel fehlgeschlagen");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "Standard-Channel nicht auffindbar"),
+    }
+}
 
 /// Erstellt eine neue Session und liefert frische Tokens.
 async fn issue_session(state: &AppState, user: &User) -> Result<TokenResponse, ApiError> {
@@ -43,15 +71,15 @@ async fn issue_session(state: &AppState, user: &User) -> Result<TokenResponse, A
     })
 }
 
-fn validate_registration(req: &RegisterRequest) -> Result<(), ApiError> {
-    let email = req.email.trim();
+/// Validiert Account-Eingaben gemeinsam für Registrierung und Ersteinrichtung.
+fn validate_credentials(email: &str, username: &str, password: &str) -> Result<(), ApiError> {
+    let email = email.trim();
     if email.len() < 3 || !email.contains('@') {
         return Err(ApiError::invalid("Ungültige Email-Adresse"));
     }
-    let name_len = req.username.chars().count();
+    let name_len = username.chars().count();
     if !(3..=32).contains(&name_len)
-        || !req
-            .username
+        || !username
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
     {
@@ -59,7 +87,7 @@ fn validate_registration(req: &RegisterRequest) -> Result<(), ApiError> {
             "Benutzername: 3–32 Zeichen, nur a–z, 0–9, . _ -",
         ));
     }
-    if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&req.password.len()) {
+    if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&password.len()) {
         return Err(ApiError::invalid(format!(
             "Passwort muss zwischen {MIN_PASSWORD_LEN} und {MAX_PASSWORD_LEN} Zeichen lang sein"
         )));
@@ -72,10 +100,15 @@ pub async fn register(
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<TokenResponse>), ApiError> {
-    if !state.config.registration_open {
-        return Err(ApiError::forbidden("Registrierung ist deaktiviert"));
+    // Registrierungs-Policy stammt nach der Einrichtung aus den Server-Einstellungen.
+    match state.store.get_settings().await? {
+        None => return Err(ApiError::forbidden("Server ist noch nicht eingerichtet")),
+        Some(s) if !s.registration_open => {
+            return Err(ApiError::forbidden("Registrierung ist deaktiviert"))
+        }
+        Some(_) => {}
     }
-    validate_registration(&req)?;
+    validate_credentials(&req.email, &req.username, &req.password)?;
 
     let RegisterRequest {
         email,
@@ -99,6 +132,9 @@ pub async fn register(
             password_hash,
         })
         .await?;
+
+    // Neue Mitglieder landen direkt im Standard-Channel (sonst leere Sidebar).
+    join_default_channel(&state, user.id).await;
 
     let tokens = issue_session(&state, &user).await?;
     Ok((StatusCode::CREATED, Json(tokens)))
@@ -197,4 +233,97 @@ pub async fn logout(
 /// `GET /api/v1/me`
 pub async fn me(auth: crate::extract::AuthUser) -> Json<UserDto> {
     Json(user_dto(&auth.user))
+}
+
+/// `GET /api/v1/server/info` — unauthentifizierter Server-Status.
+///
+/// Der Client entscheidet anhand von `setup_complete`, ob er den Einrichtungs-
+/// oder den Login-Screen zeigt.
+pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInfo>, ApiError> {
+    let info = match state.store.get_settings().await? {
+        Some(s) => ServerInfo {
+            server_name: Some(s.server_name),
+            setup_complete: true,
+            registration_open: s.registration_open,
+            protocol_version: PROTOCOL_VERSION,
+        },
+        None => ServerInfo {
+            server_name: None,
+            setup_complete: false,
+            // Vor der Einrichtung der ENV-Default als Vorschlag fürs Setup.
+            registration_open: state.config.registration_open,
+            protocol_version: PROTOCOL_VERSION,
+        },
+    };
+    Ok(Json(info))
+}
+
+/// `POST /api/v1/setup` — Ersteinrichtung: legt den ersten Admin-Account an und
+/// setzt die Server-Einstellungen. Nur möglich, solange nicht eingerichtet wurde.
+pub async fn setup(
+    State(state): State<AppState>,
+    Json(req): Json<SetupRequest>,
+) -> Result<(StatusCode, Json<TokenResponse>), ApiError> {
+    if state.store.get_settings().await?.is_some() {
+        return Err(ApiError::conflict("Server ist bereits eingerichtet"));
+    }
+    if req.server_name.trim().is_empty() {
+        return Err(ApiError::invalid("Server-Name darf nicht leer sein"));
+    }
+    validate_credentials(&req.email, &req.username, &req.password)?;
+
+    let SetupRequest {
+        server_name,
+        email,
+        username,
+        password,
+        display_name,
+        registration_open,
+    } = req;
+
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(ApiError::internal)?;
+
+    let admin = state
+        .store
+        .initialize_server(
+            NewUser {
+                email: email.trim().to_string(),
+                username,
+                display_name: display_name.filter(|d| !d.trim().is_empty()),
+                password_hash,
+            },
+            NewServerSettings {
+                server_name: server_name.trim().to_string(),
+                registration_open,
+            },
+        )
+        .await?;
+
+    // Standard-Channel #general anlegen und den Admin als Owner eintragen
+    // (best effort: scheitert das, bleibt der Server dennoch eingerichtet).
+    match state
+        .store
+        .create_channel(NewChannel {
+            name: DEFAULT_CHANNEL.to_string(),
+            topic: Some("Allgemeiner Kanal".to_string()),
+            is_private: false,
+            kind: "channel".to_string(),
+            created_by: admin.id,
+        })
+        .await
+    {
+        Ok(channel) => {
+            let _ = state
+                .store
+                .add_member(channel.id, admin.id, "owner", now_millis())
+                .await;
+        }
+        Err(e) => tracing::warn!(error = %e, "Standard-Channel konnte nicht angelegt werden"),
+    }
+
+    let tokens = issue_session(&state, &admin).await?;
+    Ok((StatusCode::CREATED, Json(tokens)))
 }

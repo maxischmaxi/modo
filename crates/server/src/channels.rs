@@ -7,15 +7,34 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use modo_domain::{Message, NewChannel};
-use modo_protocol::rest::{CreateChannelRequest, MessagePage};
-use modo_protocol::{ChannelDto, ChannelId, ErrorCode, MessageId, UserId};
+use modo_protocol::rest::{AddMemberRequest, CreateChannelRequest, MessagePage};
+use modo_protocol::{ChannelDto, ChannelId, ChannelMemberDto, ErrorCode, MessageId, UserDto, UserId};
 use modo_storage_sqlite::now_millis;
 use serde::Deserialize;
 
-use crate::dto::{channel_dto, message_dto};
+use crate::dto::{channel_dto, member_dto, message_dto, user_dto};
 use crate::error::ApiError;
 use crate::extract::AuthUser;
 use crate::AppState;
+
+/// Parst eine Channel-ID aus dem Pfad oder liefert einen 400er.
+fn parse_channel_id(s: &str) -> Result<ChannelId, ApiError> {
+    ChannelId::from_str(s).map_err(|_| ApiError::invalid("Ungültige Channel-ID"))
+}
+
+/// Stellt sicher, dass der anfragende Nutzer Mitglied des Channels ist
+/// (Autorisierung für Mitglieder-Operationen).
+async fn require_member(
+    state: &AppState,
+    channel_id: ChannelId,
+    user_id: UserId,
+) -> Result<(), ApiError> {
+    if state.store.is_member(channel_id, user_id).await? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Kein Mitglied dieses Channels"))
+    }
+}
 
 const DEFAULT_PAGE: i64 = 50;
 const MAX_PAGE: i64 = 200;
@@ -59,7 +78,7 @@ pub async fn create_channel(
         .create_channel(NewChannel {
             name: req.name.trim().to_string(),
             topic: req.topic.filter(|t| !t.trim().is_empty()),
-            is_private: false, // M2: nur öffentliche Channels
+            is_private: req.is_private,
             kind: "channel".to_string(),
             created_by: auth.user.id,
         })
@@ -73,13 +92,107 @@ pub async fn create_channel(
     Ok((StatusCode::CREATED, Json(channel_dto(&channel))))
 }
 
-/// `GET /api/v1/channels`
+/// `GET /api/v1/channels` — die Channels, in denen der Nutzer Mitglied ist (Sidebar).
 pub async fn list_channels(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<Vec<ChannelDto>>, ApiError> {
+    let channels = state.store.list_channels_for_user(auth.user.id).await?;
+    Ok(Json(channels.iter().map(channel_dto).collect()))
+}
+
+/// `GET /api/v1/channels/browse` — öffentliche Channels zum Beitreten.
+pub async fn browse_channels(
     State(state): State<AppState>,
     _auth: AuthUser,
 ) -> Result<Json<Vec<ChannelDto>>, ApiError> {
     let channels = state.store.list_public_channels().await?;
     Ok(Json(channels.iter().map(channel_dto).collect()))
+}
+
+/// `POST /api/v1/channels/{id}/join` — einem öffentlichen Channel selbst beitreten.
+pub async fn join_channel(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(channel): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let channel_id = parse_channel_id(&channel)?;
+    let ch = state
+        .store
+        .get_channel(channel_id)
+        .await?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "Channel nicht gefunden"))?;
+    if ch.is_private {
+        return Err(ApiError::forbidden(
+            "Privater Channel — Beitritt nur per Einladung",
+        ));
+    }
+    state
+        .store
+        .add_member(channel_id, auth.user.id, "member", now_millis())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/channels/{id}/members` — Mitglieder eines Channels.
+pub async fn list_members(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(channel): Path<String>,
+) -> Result<Json<Vec<ChannelMemberDto>>, ApiError> {
+    let channel_id = parse_channel_id(&channel)?;
+    require_member(&state, channel_id, auth.user.id).await?;
+    let members = state.store.list_members(channel_id).await?;
+    Ok(Json(members.iter().map(member_dto).collect()))
+}
+
+/// `POST /api/v1/channels/{id}/members` — einen Workspace-Nutzer einladen.
+pub async fn add_member(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(channel): Path<String>,
+    Json(req): Json<AddMemberRequest>,
+) -> Result<(StatusCode, Json<ChannelMemberDto>), ApiError> {
+    let channel_id = parse_channel_id(&channel)?;
+    require_member(&state, channel_id, auth.user.id).await?;
+    let user = state
+        .store
+        .find_by_id(req.user_id)
+        .await?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "Nutzer nicht gefunden"))?;
+    state
+        .store
+        .add_member(channel_id, req.user_id, "member", now_millis())
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ChannelMemberDto {
+            user: user_dto(&user),
+            role: "member".to_string(),
+        }),
+    ))
+}
+
+/// `DELETE /api/v1/channels/{id}/members/{user_id}` — Mitglied entfernen (oder selbst verlassen).
+pub async fn remove_member(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((channel, user)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let channel_id = parse_channel_id(&channel)?;
+    let user_id = UserId::from_str(&user).map_err(|_| ApiError::invalid("Ungültige Nutzer-ID"))?;
+    require_member(&state, channel_id, auth.user.id).await?;
+    state.store.remove_member(channel_id, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/users` — alle Workspace-Nutzer (für den Mitglieder-Picker).
+pub async fn list_users(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> Result<Json<Vec<UserDto>>, ApiError> {
+    let users = state.store.list_users().await?;
+    Ok(Json(users.iter().map(user_dto).collect()))
 }
 
 #[derive(Debug, Deserialize)]

@@ -16,28 +16,81 @@
 //! Dieser Schnitt ist der Schlüssel für den späteren Mobile-Port: derselbe Core
 //! wird unverändert weiterverwendet, nur die UI wird ausgetauscht.
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
 
-use modo_protocol::{ChannelDto, ChannelId, MessageDto, MessageId, UserDto};
+use modo_protocol::{
+    ChannelDto, ChannelId, ChannelMemberDto, MessageDto, MessageId, UserDto, UserId,
+};
 
+mod cache;
 mod net;
 
 /// Befehle, die die UI an den Core schickt.
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// Server-Status abfragen (vor dem Login, unauthentifiziert), um zwischen
+    /// Einrichtungs- und Login-Screen zu entscheiden.
+    ProbeServer { base_url: String },
+    /// Ersteinrichtung: ersten Admin-Account anlegen und direkt verbinden.
+    SetupServer {
+        base_url: String,
+        server_name: String,
+        email: String,
+        username: String,
+        password: String,
+        display_name: Option<String>,
+        registration_open: bool,
+    },
     /// Mit einem Server verbinden und anmelden.
     Connect {
         base_url: String,
         login: String,
         password: String,
     },
-    /// Channel-Liste laden.
+    /// Sitzung aus gespeichertem Refresh-Token wiederherstellen (App-Start), ohne
+    /// dass der Nutzer Anmeldedaten eingeben muss.
+    RestoreSession {
+        base_url: String,
+        refresh_token: String,
+    },
+    /// Channel-Liste laden (Channels, in denen man Mitglied ist).
     LoadChannels,
     /// Einen Channel öffnen: Verlauf laden + live abonnieren.
     OpenChannel(ChannelId),
-    /// Eine Nachricht senden.
-    SendMessage { channel_id: ChannelId, body: String },
+    /// Ältere Nachrichten eines Channels nachladen (Scroll-up) — vom Server vor
+    /// dem `before`-Cursor; das Ergebnis wird auch in den Cache gemergt.
+    LoadOlder {
+        channel_id: ChannelId,
+        before: MessageId,
+    },
+    /// Eine Nachricht senden. `client_msg_id` wird von der UI erzeugt (UUID v7),
+    /// dient der Server-Idempotenz und erlaubt der UI, die optimistisch gezeigte
+    /// Nachricht später via [`CoreEvent::MessageAck`] zu bestätigen.
+    SendMessage {
+        channel_id: ChannelId,
+        body: String,
+        client_msg_id: Uuid,
+    },
+    /// Einen neuen Channel anlegen (man wird automatisch Owner/Mitglied).
+    CreateChannel {
+        name: String,
+        topic: Option<String>,
+        is_private: bool,
+    },
+    /// Einem öffentlichen Channel beitreten.
+    JoinChannel(ChannelId),
+    /// Öffentliche Channels zum Beitreten laden.
+    LoadBrowse,
+    /// Mitglieder eines Channels laden.
+    LoadMembers(ChannelId),
+    /// Einen Workspace-Nutzer zu einem Channel hinzufügen (einladen).
+    AddMember { channel_id: ChannelId, user_id: UserId },
+    /// Ein Mitglied aus einem Channel entfernen.
+    RemoveMember { channel_id: ChannelId, user_id: UserId },
+    /// Alle Workspace-Nutzer laden (für den Mitglieder-Picker).
+    LoadUsers,
     /// Netzwerk-Thread beenden.
     Shutdown,
 }
@@ -46,19 +99,88 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
     Connecting,
+    /// Ergebnis von [`Command::ProbeServer`]: Server erreichbar, Status bekannt.
+    ServerProbed {
+        base_url: String,
+        server_name: Option<String>,
+        setup_complete: bool,
+        registration_open: bool,
+    },
+    /// Server-Status konnte nicht abgefragt werden (URL falsch, offline …).
+    ProbeFailed {
+        error: String,
+    },
     Connected {
         user: UserDto,
     },
     ConnectFailed {
         error: String,
     },
+    /// Frischer Refresh-Token nach Login/Rotation — vom Client **sofort**
+    /// persistent zu speichern, da der vorherige serverseitig entwertet ist.
+    SessionPersist {
+        base_url: String,
+        refresh_token: String,
+    },
+    /// Gespeicherte Sitzung ist endgültig ungültig (Refresh-Token abgelaufen oder
+    /// widerrufen). Der Client soll den Token verwerfen und neu anmelden lassen.
+    SessionInvalid {
+        base_url: String,
+    },
     Disconnected,
     Channels(Vec<ChannelDto>),
-    History {
+    /// Startup-Hydration aus dem Cache: Sidebar + (falls vorhanden) der zuletzt
+    /// offene Channel, der wiederhergestellt werden soll. Bewusst getrennt von
+    /// [`CoreEvent::Channels`] (Netzwerk), damit der Start den **letzten** Channel
+    /// öffnet statt automatisch den ersten.
+    Hydrated {
+        channels: Vec<ChannelDto>,
+        last_channel: Option<ChannelId>,
+    },
+    /// Ein soeben angelegter Channel — die UI öffnet ihn direkt.
+    ChannelCreated(ChannelDto),
+    /// Erfolgreich einem Channel beigetreten — die UI lädt die Sidebar neu und
+    /// öffnet ihn.
+    JoinedChannel(ChannelId),
+    /// Öffentliche Channels (Antwort auf [`Command::LoadBrowse`]).
+    BrowseChannels(Vec<ChannelDto>),
+    /// Mitglieder eines Channels (Antwort auf Lade-/Hinzufügen-/Entfernen-Befehle).
+    Members {
+        channel_id: ChannelId,
+        members: Vec<ChannelMemberDto>,
+    },
+    /// Alle Workspace-Nutzer (Antwort auf [`Command::LoadUsers`]).
+    Users(Vec<UserDto>),
+    /// Nachrichten eines Channels für die UI. `from_cache = true` ist die
+    /// **sofortige** Antwort aus dem lokalen Cache (beim Öffnen), `false` die
+    /// reconciliierte Fassung nach dem Server-Abgleich.
+    ChannelMessages {
         channel_id: ChannelId,
         messages: Vec<MessageDto>,
+        from_cache: bool,
+    },
+    /// Ältere Nachrichten (Antwort auf [`Command::LoadOlder`]) zum Voranstellen
+    /// am Anfang der aktuellen Liste. `has_more` ist `false`, wenn der Server-
+    /// Verlauf erschöpft ist.
+    OlderMessages {
+        channel_id: ChannelId,
+        messages: Vec<MessageDto>,
+        has_more: bool,
     },
     MessageCreated(MessageDto),
+    /// Server hat eine zuvor gesendete Nachricht angenommen: ordnet die
+    /// client-seitige `client_msg_id` der endgültigen `message_id` zu.
+    MessageAck {
+        client_msg_id: Uuid,
+        message_id: MessageId,
+        seq: u64,
+    },
+    /// Server hat eine gesendete Nachricht abgelehnt (referenziert über
+    /// `client_msg_id`); die UI kann die optimistische Nachricht markieren.
+    MessageFailed {
+        client_msg_id: Uuid,
+        error: String,
+    },
     MessageUpdated {
         message_id: MessageId,
         channel_id: ChannelId,
@@ -77,7 +199,9 @@ pub enum CoreEvent {
 pub struct ClientCore {
     cmd_tx: UnboundedSender<Command>,
     event_rx: Receiver<CoreEvent>,
+    cache_tx: Sender<cache::CacheRequest>,
     _net: std::thread::JoinHandle<()>,
+    _cache: std::thread::JoinHandle<()>,
 }
 
 impl ClientCore {
@@ -85,7 +209,18 @@ impl ClientCore {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<CoreEvent>();
+        let (cache_tx, cache_rx) = crossbeam_channel::unbounded::<cache::CacheRequest>();
 
+        // Cache-Thread: besitzt die SQLite-Connection exklusiv (synchron, eigener
+        // Thread, damit Bulk-Writes nie die WebSocket-Tasks des Netzwerk-Threads
+        // blockieren). Teilt sich `event_tx` mit dem Netzwerk-Thread.
+        let cache_event_tx = event_tx.clone();
+        let cache = std::thread::Builder::new()
+            .name("modo-cache".to_string())
+            .spawn(move || cache::run(cache_rx, cache_event_tx))
+            .expect("Cache-Thread konnte nicht gestartet werden");
+
+        let net_cache_tx = cache_tx.clone();
         let net = std::thread::Builder::new()
             .name("modo-net".to_string())
             .spawn(move || {
@@ -93,7 +228,7 @@ impl ClientCore {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(net::run(cmd_rx, event_tx)),
+                    Ok(rt) => rt.block_on(net::run(cmd_rx, event_tx, net_cache_tx)),
                     Err(e) => {
                         let _ = event_tx.send(CoreEvent::Error(format!("Runtime-Fehler: {e}")));
                     }
@@ -104,13 +239,39 @@ impl ClientCore {
         Self {
             cmd_tx,
             event_rx,
+            cache_tx,
             _net: net,
+            _cache: cache,
         }
     }
 
     /// Nimmt einen Befehl entgegen (nicht-blockierend).
     pub fn dispatch(&self, command: Command) {
         let _ = self.cmd_tx.send(command);
+    }
+
+    /// Fordert den Verlauf eines Channels **sofort** aus dem lokalen Cache an
+    /// (Antwort als [`CoreEvent::ChannelMessages`] mit `from_cache = true`).
+    /// Geht direkt an den Cache-Thread — ein laufender Netzwerk-Call darf den
+    /// Channel-Wechsel nicht verzögern.
+    pub fn load_channel_from_cache(&self, channel_id: ChannelId) {
+        let _ = self.cache_tx.send(cache::CacheRequest::LoadChannel { channel_id });
+    }
+
+    /// Hydriert beim App-Start die Sidebar des zuletzt genutzten Servers **aus dem
+    /// Cache**, bevor das Netzwerk antwortet. Öffnet die Server-DB und stößt die
+    /// Hydration an (beides direkt am Cache-Thread, am Netzwerk-Thread vorbei).
+    pub fn hydrate_from_cache(&self, base_url: String) {
+        let _ = self.cache_tx.send(cache::CacheRequest::Open { base_url });
+        let _ = self.cache_tx.send(cache::CacheRequest::Hydrate);
+    }
+
+    /// Merkt sich den zuletzt geöffneten Channel (persistiert im Cache), damit der
+    /// nächste App-Start ihn wiederherstellt statt automatisch den ersten zu öffnen.
+    pub fn set_last_channel(&self, channel_id: ChannelId) {
+        let _ = self
+            .cache_tx
+            .send(cache::CacheRequest::SetLastChannel(channel_id));
     }
 
     /// Holt alle seit dem letzten Aufruf angefallenen Ereignisse ab
@@ -129,5 +290,6 @@ impl Default for ClientCore {
 impl Drop for ClientCore {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(Command::Shutdown);
+        let _ = self.cache_tx.send(cache::CacheRequest::Shutdown);
     }
 }

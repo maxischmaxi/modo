@@ -26,3 +26,12 @@ pub fn config_dir() -> PathBuf {
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("modo-config"))
 }
+
+/// Verzeichnis für die lokalen SQLite-Cache-DBs (eine Datei pro Server).
+///
+/// Liegt unter [`data_dir`]; der Aufrufer ist dafür verantwortlich, das
+/// Verzeichnis bei Bedarf anzulegen (`std::fs::create_dir_all`).
+#[must_use]
+pub fn cache_dir() -> PathBuf {
+    data_dir().join("cache")
+}

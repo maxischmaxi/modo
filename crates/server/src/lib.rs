@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use modo_broker::Broker;
 use modo_domain::Store;
@@ -57,14 +57,27 @@ impl AppState {
 /// Baut den vollständigen Router (REST + WebSocket).
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
+        .route("/server/info", get(routes::server_info))
+        .route("/setup", post(routes::setup))
         .route("/auth/register", post(routes::register))
         .route("/auth/login", post(routes::login))
         .route("/auth/refresh", post(routes::refresh))
         .route("/auth/logout", post(routes::logout))
         .route("/me", get(routes::me))
+        .route("/users", get(channels::list_users))
         .route(
             "/channels",
             get(channels::list_channels).post(channels::create_channel),
+        )
+        .route("/channels/browse", get(channels::browse_channels))
+        .route("/channels/{id}/join", post(channels::join_channel))
+        .route(
+            "/channels/{id}/members",
+            get(channels::list_members).post(channels::add_member),
+        )
+        .route(
+            "/channels/{id}/members/{user_id}",
+            delete(channels::remove_member),
         )
         .route("/channels/{id}/messages", get(channels::list_messages))
         .route("/threads/{id}", get(channels::list_thread))

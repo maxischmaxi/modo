@@ -2,7 +2,7 @@
 
 use modo_protocol::{ChannelId, MessageId, UserId};
 
-use crate::entity::Millis;
+use crate::entity::{Millis, User};
 
 #[derive(Debug, Clone)]
 pub struct Channel {
@@ -16,6 +16,17 @@ pub struct Channel {
     pub created_at: Millis,
     /// Aktuelle höchste Sequenznummer im Channel.
     pub last_seq: i64,
+}
+
+/// Ein Channel-Mitglied — der Nutzer samt seiner **Channel-Rolle** (Join aus
+/// `channel_members` + `users`). Der `password_hash` im `User` verlässt die
+/// API-Schicht nie (das DTO-Mapping lässt ihn weg).
+#[derive(Debug, Clone)]
+pub struct ChannelMember {
+    pub user: User,
+    /// `"owner"` oder `"member"`.
+    pub role: String,
+    pub joined_at: Millis,
 }
 
 #[derive(Debug, Clone)]

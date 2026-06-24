@@ -1,7 +1,7 @@
 //! Abbildung von Domänen-Entitäten auf Wire-DTOs.
 
-use modo_domain::{Channel, Message, User};
-use modo_protocol::{ChannelDto, ChannelKind, MessageDto, UserDto};
+use modo_domain::{Channel, ChannelMember, Message, User};
+use modo_protocol::{ChannelDto, ChannelKind, ChannelMemberDto, MessageDto, UserDto, UserRole};
 
 /// Bildet die Domänen-`User` (enthält `password_hash`) auf das öffentliche DTO ab.
 pub fn user_dto(u: &User) -> UserDto {
@@ -10,6 +10,11 @@ pub fn user_dto(u: &User) -> UserDto {
         username: u.username.clone(),
         display_name: u.display_name.clone(),
         avatar_file_id: None,
+        role: if u.is_admin() {
+            UserRole::Admin
+        } else {
+            UserRole::Member
+        },
     }
 }
 
@@ -25,6 +30,13 @@ pub fn channel_dto(c: &Channel) -> ChannelDto {
         },
         is_private: c.is_private,
         created_at: c.created_at,
+    }
+}
+
+pub fn member_dto(m: &ChannelMember) -> ChannelMemberDto {
+    ChannelMemberDto {
+        user: user_dto(&m.user),
+        role: m.role.clone(),
     }
 }
 
