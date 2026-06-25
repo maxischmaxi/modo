@@ -20,6 +20,13 @@ pub struct Config {
     pub access_ttl: Duration,
     /// Lebensdauer der Refresh-Tokens.
     pub refresh_ttl: Duration,
+    /// Öffentliche LiveKit-WS-URL (`wss://…`), die der Client zum Beitritt nutzt.
+    /// `None` deaktiviert das Anruf-Feature.
+    pub livekit_url: Option<String>,
+    /// LiveKit-API-Key (zum Signieren der Room-Tokens).
+    pub livekit_api_key: Option<String>,
+    /// LiveKit-API-Secret (zum Signieren der Room-Tokens).
+    pub livekit_api_secret: Option<String>,
 }
 
 impl Config {
@@ -42,6 +49,8 @@ impl Config {
             .map(|v| !v.eq_ignore_ascii_case("closed"))
             .unwrap_or(true);
 
+        let env_opt = |key: &str| std::env::var(key).ok().filter(|s| !s.trim().is_empty());
+
         Self {
             bind,
             public_url,
@@ -50,6 +59,17 @@ impl Config {
             registration_open,
             access_ttl: Duration::from_secs(15 * 60),
             refresh_ttl: Duration::from_secs(30 * 24 * 60 * 60),
+            livekit_url: env_opt("MODO_LIVEKIT_URL"),
+            livekit_api_key: env_opt("MODO_LIVEKIT_API_KEY"),
+            livekit_api_secret: env_opt("MODO_LIVEKIT_API_SECRET"),
         }
+    }
+
+    /// Ob Sprach-/Video-Anrufe aktiviert sind (alle LiveKit-Parameter gesetzt).
+    #[must_use]
+    pub fn calls_enabled(&self) -> bool {
+        self.livekit_url.is_some()
+            && self.livekit_api_key.is_some()
+            && self.livekit_api_secret.is_some()
     }
 }

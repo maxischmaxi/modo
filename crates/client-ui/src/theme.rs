@@ -337,6 +337,8 @@ pub struct Tokens {
     pub link: Color,
     pub code_text: Color,
     pub code_bg: Color,
+    /// Rahmen um Code-Blöcke (dezente Abgrenzung gegen den Nachrichten-Hintergrund).
+    pub code_border: Color,
     pub inline_code_bg: Color,
     pub quote_bar: Color,
     // -- Akzent (dürfen Verlauf sein) --
@@ -345,6 +347,9 @@ pub struct Tokens {
     pub accent_active: Fill,
     // -- abgeleitet, solide --
     pub selection: Color,
+    // -- Status (akzent-unabhängig) --
+    /// Grün für aktive Calls / Online-Indikatoren (pulsierendes Sidebar-Icon).
+    pub status_active: Color,
 }
 
 /// Neutrale (akzent-unabhängige) Basispalette eines Modus.
@@ -370,8 +375,10 @@ struct Neutral {
     text_error: Color,
     code_text: Color,
     code_bg: Color,
+    code_border: Color,
     inline_code_bg: Color,
     quote_bar: Color,
+    status_active: Color,
 }
 
 /// Akzent-Beschreibung eines Schemas in einem Modus.
@@ -410,8 +417,10 @@ fn dark_neutral() -> Neutral {
         text_error: rgb(240, 130, 130),
         code_text: rgb(226, 200, 160),
         code_bg: rgb(28, 31, 39),
+        code_border: rgb(50, 55, 68),
         inline_code_bg: rgb(46, 50, 60),
         quote_bar: rgb(90, 98, 116),
+        status_active: rgb(80, 210, 120),
     }
 }
 
@@ -438,8 +447,10 @@ fn light_neutral() -> Neutral {
         text_error: rgb(200, 60, 60),
         code_text: rgb(120, 92, 40),
         code_bg: rgb(238, 240, 244),
+        code_border: rgb(220, 223, 230),
         inline_code_bg: rgb(228, 231, 237),
         quote_bar: rgb(170, 176, 188),
+        status_active: rgb(40, 170, 90),
     }
 }
 
@@ -551,12 +562,14 @@ pub fn build_tokens(scheme: Scheme, mode: EffectiveMode) -> Tokens {
         link,
         code_text: n.code_text,
         code_bg: n.code_bg,
+        code_border: n.code_border,
         inline_code_bg: n.inline_code_bg,
         quote_bar: n.quote_bar,
         accent: a.fill,
         accent_hover: a.hover,
         accent_active: a.active,
         selection: Color { a: 70, ..accent_base },
+        status_active: n.status_active,
     }
 }
 

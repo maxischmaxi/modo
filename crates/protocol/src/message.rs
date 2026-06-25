@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::dto::{ChannelDto, MessageDto, PresenceStatus, UserDto};
+use crate::dto::{CallMediaKind, ChannelDto, MessageDto, PresenceStatus, UserDto};
 use crate::error::ErrorCode;
 use crate::ids::{AttachmentId, ChannelId, MessageId, UserId};
 
@@ -81,6 +81,20 @@ pub enum ClientMessage {
         up_to_message_id: MessageId,
     },
 
+    /// Einen laufenden Call verlassen / auflegen. Der eigentliche **Beitritt**
+    /// erfolgt nicht hier, sondern über den autorisierten REST-Token-Endpoint
+    /// (`POST /channels/{id}/call/token`). Verlassen über die ohnehin offene WS
+    /// ist der natürlichste Weg.
+    LeaveCall {
+        channel_id: ChannelId,
+    },
+
+    /// Einen eingehenden DM-Ruf ablehnen (benachrichtigt den Anrufer, ohne
+    /// selbst beizutreten).
+    DeclineCall {
+        channel_id: ChannelId,
+    },
+
     /// App-Level-Keepalive.
     Ping,
 }
@@ -146,12 +160,49 @@ pub enum ServerMessage {
         user_id: UserId,
         status: PresenceStatus,
         last_active: i64,
+        /// Ob der Nutzer gerade in **irgendeinem** Call ist ("busy"). Verrät
+        /// bewusst **nicht**, in welchem Channel — nur den Status. Treibt die
+        /// Sidebar-Busy-Anzeige und das Anruf-Sperren.
+        #[serde(default)]
+        in_call: bool,
     },
 
     ReadReceipt {
         channel_id: ChannelId,
         user_id: UserId,
         up_to_message_id: MessageId,
+    },
+
+    /// In einem Channel/DM wurde ein Call gestartet (an alle Channel-Abonnenten).
+    /// Treibt das „Anruf beitreten"-Banner und das grün-pulsierende Sidebar-Icon.
+    CallStarted {
+        channel_id: ChannelId,
+        media_kind: CallMediaKind,
+        started_by: UserId,
+        participant_count: u32,
+        started_at: i64,
+    },
+
+    /// Teilnehmer eines laufenden Calls haben sich geändert (Join/Leave/Disconnect).
+    CallParticipantsChanged {
+        channel_id: ChannelId,
+        participant_count: u32,
+        /// Voller Teilnehmer-Snapshot (für Kacheln/Avatare).
+        participants: Vec<UserId>,
+    },
+
+    /// Letzter Teilnehmer ist raus → Call beendet. Banner/Icon entfernen.
+    CallEnded {
+        channel_id: ChannelId,
+    },
+
+    /// DM-spezifisch: beim Empfänger klingeln. Wird **gezielt** an die Connections
+    /// der Gegenseite zugestellt (nicht an den Initiator). Channel-Calls erzeugen
+    /// bewusst **kein** `IncomingCall` (kein Sound).
+    IncomingCall {
+        channel_id: ChannelId,
+        from: UserId,
+        media_kind: CallMediaKind,
     },
 
     ChannelCreated {

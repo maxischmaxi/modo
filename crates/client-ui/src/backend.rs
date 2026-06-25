@@ -16,7 +16,10 @@ use sdl3::video::{Window, WindowContext};
 
 use cosmic_text::{Attrs, Family, Style, Weight};
 
+use std::collections::HashMap;
+
 use crate::app::{App, FrameInput, Key, KeyPress};
+use crate::audio::RingPlayer;
 use crate::geometry::{Color, Fill, Rect};
 use crate::icons::Icon;
 use crate::render::{
@@ -52,6 +55,20 @@ pub struct Sdl3Renderer<'tc> {
     tokens: Tokens,
     /// Aktive Typografie (Familie + Basisgröße).
     typo: Typography,
+    /// `TextureCreator` (geliehen, lebt für die Loop) — für Video-Texturen.
+    creator: &'tc TextureCreator<WindowContext>,
+    /// Streaming-Texturen je Video-Track (Key = stabile Track-ID).
+    video_textures: HashMap<u64, VideoTex<'tc>>,
+    /// Klingelton-Player (None, wenn kein Audio-Gerät verfügbar ist).
+    ring: Option<RingPlayer>,
+}
+
+/// Eine Video-Streaming-Textur samt zuletzt hochgeladenem Frame-Stand.
+struct VideoTex<'tc> {
+    tex: Texture<'tc>,
+    generation: u64,
+    w: u32,
+    h: u32,
 }
 
 /// Kantenlänge der quadratischen Eckenmaske (physische px, wird je Radius
@@ -201,6 +218,7 @@ impl<'tc> Sdl3Renderer<'tc> {
     fn new(
         canvas: Canvas<Window>,
         creator: &'tc TextureCreator<WindowContext>,
+        audio: Option<sdl3::AudioSubsystem>,
     ) -> Result<Self, String> {
         let text = TextRenderer::new(creator)?;
         let mut me = Self {
@@ -216,6 +234,9 @@ impl<'tc> Sdl3Renderer<'tc> {
             opacity: 1.0,
             tokens: Tokens::default(),
             typo: Typography::default(),
+            creator,
+            video_textures: HashMap::new(),
+            ring: audio.and_then(RingPlayer::new),
         };
         me.update_scale();
         Ok(me)
@@ -495,6 +516,37 @@ impl Renderer for Sdl3Renderer<'_> {
         let mut decorations = Vec::new();
         let mut span_rects = Vec::with_capacity(shaped.glyphs.len());
         let line_thick = (size * s * 0.07).max(1.0);
+
+        // Inline-Code-Hintergründe werden **nicht** pro Glyph gezeichnet (das ergäbe
+        // ein scharfkantiges, volle-Zeilenhöhe-Band, das am Text klebt), sondern als
+        // zusammenhängender Lauf gleicher Farbe pro Zeile zu **einem** gepolsterten,
+        // gerundeten, vertikal zentrierten „Pill" zusammengefasst.
+        const INLINE_CODE_PAD_X: f32 = 4.0; // logisches Polster links/rechts
+        const INLINE_CODE_RADIUS: f32 = 5.0; // logischer Eckenradius
+        const INLINE_CODE_H_FRAC: f32 = 0.82; // Pill-Höhe als Anteil der Zeilenhöhe
+        struct BgRun {
+            color: Color,
+            line_top: f32,
+            line_h: f32,
+            x_min: f32,
+            x_max: f32,
+        }
+        let flush_bg = |run: &BgRun, decs: &mut Vec<Decoration>| {
+            let pad_x = INLINE_CODE_PAD_X * s;
+            let pill_h = (run.line_h * INLINE_CODE_H_FRAC).max(1.0);
+            let inset = (run.line_h - pill_h) * 0.5;
+            decs.push(Decoration {
+                kind: DecoKind::Background,
+                x: run.x_min - pad_x,
+                y: run.line_top + inset,
+                w: (run.x_max - run.x_min) + pad_x * 2.0,
+                h: pill_h,
+                color: Some(run.color),
+                radius: (INLINE_CODE_RADIUS * s).min(pill_h * 0.5),
+            });
+        };
+        let mut bg_run: Option<BgRun> = None;
+
         for g in &shaped.glyphs {
             let style = spans.get(g.metadata).map(|sp| sp.style).unwrap_or_default();
             glyphs.push(PlacedGlyph {
@@ -503,15 +555,30 @@ impl Renderer for Sdl3Renderer<'_> {
                 y: g.base_y as f32,
                 color: style.color,
             });
+            // Zusammenhängende Inline-Code-Läufe (gleiche Farbe, gleiche Zeile) mergen.
             if let Some(bg) = style.background {
-                decorations.push(Decoration {
-                    kind: DecoKind::Background,
-                    x: g.gx,
-                    y: g.line_top,
-                    w: g.gw,
-                    h: g.line_height,
-                    color: Some(bg),
-                });
+                let extend = matches!(
+                    &bg_run,
+                    Some(run) if run.color == bg && (run.line_top - g.line_top).abs() < 0.5
+                );
+                if extend {
+                    let run = bg_run.as_mut().unwrap();
+                    run.x_min = run.x_min.min(g.gx);
+                    run.x_max = run.x_max.max(g.gx + g.gw);
+                } else {
+                    if let Some(run) = bg_run.take() {
+                        flush_bg(&run, &mut decorations);
+                    }
+                    bg_run = Some(BgRun {
+                        color: bg,
+                        line_top: g.line_top,
+                        line_h: g.line_height,
+                        x_min: g.gx,
+                        x_max: g.gx + g.gw,
+                    });
+                }
+            } else if let Some(run) = bg_run.take() {
+                flush_bg(&run, &mut decorations);
             }
             if style.underline {
                 decorations.push(Decoration {
@@ -521,6 +588,7 @@ impl Renderer for Sdl3Renderer<'_> {
                     w: g.gw,
                     h: line_thick,
                     color: style.color,
+                    radius: 0.0,
                 });
             }
             if style.strike {
@@ -531,12 +599,16 @@ impl Renderer for Sdl3Renderer<'_> {
                     w: g.gw,
                     h: line_thick,
                     color: style.color,
+                    radius: 0.0,
                 });
             }
             span_rects.push(SpanRect {
                 index: g.metadata,
                 rect: Rect::new(g.gx / s, g.line_top / s, g.gw / s, g.line_height / s),
             });
+        }
+        if let Some(run) = bg_run.take() {
+            flush_bg(&run, &mut decorations);
         }
 
         let line_h = size * LINE_HEIGHT_FACTOR;
@@ -554,13 +626,21 @@ impl Renderer for Sdl3Renderer<'_> {
         let ox = (origin.0 * s).round();
         let oy = (origin.1 * s).round();
 
-        // 1. Hintergründe (hinter dem Text).
+        // 1. Hintergründe (hinter dem Text). Inline-Code-Pills (radius > 0) werden
+        // gerundet gezeichnet; `fill_round_rect` rechnet selbst in physische px und
+        // tönt/blendet (Opacity) wie der Rest.
         for d in shaped.decorations.iter().filter(|d| d.kind == DecoKind::Background) {
-            let c = self.tinted(d.color.unwrap_or(default_color));
-            self.canvas.set_draw_color(to_sdl_color(c));
-            let _ = self
-                .canvas
-                .fill_rect(FRect::new(ox + d.x, oy + d.y, d.w, d.h));
+            let color = d.color.unwrap_or(default_color);
+            if d.radius >= 1.0 {
+                let lr = Rect::new((ox + d.x) / s, (oy + d.y) / s, d.w / s, d.h / s);
+                self.fill_round_rect(lr, d.radius / s, color);
+            } else {
+                let c = self.tinted(color);
+                self.canvas.set_draw_color(to_sdl_color(c));
+                let _ = self
+                    .canvas
+                    .fill_rect(FRect::new(ox + d.x, oy + d.y, d.w, d.h));
+            }
         }
 
         // 2. Glyphen.
@@ -687,6 +767,74 @@ impl Renderer for Sdl3Renderer<'_> {
             .set_clipboard_text(text);
     }
 
+    fn draw_video_frame(
+        &mut self,
+        key: u64,
+        generation: u64,
+        rect: Rect,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let needed = (width as usize) * (height as usize) * 4;
+        if width == 0 || height == 0 || rgba.len() < needed {
+            return;
+        }
+        // RGBA-Bytes (R,G,B,A) entsprechen auf Little-Endian dem SDL-Format
+        // ABGR8888 (vgl. die Eckenmaske `build_corner_mask`).
+        let format: PixelFormat = PixelFormatEnum::ABGR8888.into();
+
+        let recreate = match self.video_textures.get(&key) {
+            Some(vt) => vt.w != width || vt.h != height,
+            None => true,
+        };
+        if recreate {
+            let Ok(mut tex) = self.creator.create_texture_streaming(format, width, height) else {
+                return;
+            };
+            tex.set_blend_mode(BlendMode::None);
+            tex.set_scale_mode(ScaleMode::Linear);
+            let _ = tex.update(None, &rgba[..needed], (width * 4) as usize);
+            self.video_textures.insert(
+                key,
+                VideoTex {
+                    tex,
+                    generation,
+                    w: width,
+                    h: height,
+                },
+            );
+        } else if let Some(vt) = self.video_textures.get_mut(&key) {
+            if vt.generation != generation {
+                let _ = vt.tex.update(None, &rgba[..needed], (width * 4) as usize);
+                vt.generation = generation;
+            }
+        }
+
+        // Letterbox: Seitenverhältnis erhalten, zentriert in `rect`.
+        let aspect_src = width as f32 / height as f32;
+        let aspect_dst = rect.w / rect.h;
+        let (dw, dh) = if aspect_src > aspect_dst {
+            (rect.w, rect.w / aspect_src)
+        } else {
+            (rect.h * aspect_src, rect.h)
+        };
+        let dx = rect.x + (rect.w - dw) * 0.5;
+        let dy = rect.y + (rect.h - dh) * 0.5;
+        let s = self.scale;
+        let dst = FRect::new(dx * s, dy * s, dw * s, dh * s);
+
+        if let Some(vt) = self.video_textures.get(&key) {
+            let _ = self.canvas.copy(&vt.tex, None, dst);
+        }
+    }
+
+    fn play_ringtone(&mut self, on: bool) {
+        if let Some(ring) = &self.ring {
+            ring.set(on);
+        }
+    }
+
     fn present(&mut self) {
         self.canvas.present();
     }
@@ -717,7 +865,9 @@ pub fn run(title: &str, width: u32, height: u32, app: &mut dyn App) -> Result<()
     canvas.set_blend_mode(BlendMode::Blend);
     // `texture_creator` lebt für die gesamte Loop und wird vom Renderer geliehen.
     let texture_creator = canvas.texture_creator();
-    let mut renderer = Sdl3Renderer::new(canvas, &texture_creator)?;
+    // Audio ist optional: ohne Gerät bleibt der Klingelton ein no-op.
+    let audio = sdl.audio().ok();
+    let mut renderer = Sdl3Renderer::new(canvas, &texture_creator, audio)?;
     let mut event_pump = sdl.event_pump().map_err(|e| e.to_string())?;
 
     // Text-Input inkl. IME global aktivieren (Fokus steuert das UI-Toolkit).

@@ -19,6 +19,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::calls;
 use crate::dto::message_dto;
 use crate::error::ApiError;
 use crate::extract::authenticate_access;
@@ -67,6 +68,27 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User) {
         server_time: now_millis(),
     });
 
+    // Presence: Connection registrieren (broadcastet ggf. Online und schickt der
+    // neuen Connection den Snapshot aller anderen Online-/Busy-Nutzer).
+    let conn_id = state.presence.next_conn_id();
+    state.presence.connect(user.id, conn_id, tx.clone());
+
+    // Snapshot laufender Calls in Channels, in denen der Nutzer Mitglied ist
+    // (Zugriffsschutz) — damit Banner/Sidebar-Icon sofort stimmen.
+    for cid in state.calls.active_channels() {
+        if let Ok(true) = state.store.is_member(cid, user.id).await {
+            if let Some(snap) = state.calls.snapshot(cid) {
+                let _ = tx.send(ServerMessage::CallStarted {
+                    channel_id: cid,
+                    media_kind: snap.media_kind,
+                    started_by: snap.started_by,
+                    participant_count: snap.participants.len() as u32,
+                    started_at: snap.started_at,
+                });
+            }
+        }
+    }
+
     let mut subscriptions: HashMap<ChannelId, JoinHandle<()>> = HashMap::new();
 
     while let Some(Ok(message)) = stream.next().await {
@@ -89,6 +111,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, user: User) {
     }
 
     // Aufräumen.
+    // Den Nutzer aus allen Calls entfernen (feuert CallEnded/ParticipantsChanged
+    // an die Mitglieder), dann die Connection aus der Presence abmelden.
+    calls::handle_leave_all(&state, user.id).await;
+    state.presence.disconnect(user.id, conn_id);
     for (_, handle) in subscriptions {
         handle.abort();
     }
@@ -290,6 +316,14 @@ async fn handle_client_message(
                     });
                 }
             }
+        }
+
+        ClientMessage::LeaveCall { channel_id } => {
+            calls::handle_leave(state, channel_id, user.id).await;
+        }
+
+        ClientMessage::DeclineCall { channel_id } => {
+            calls::handle_decline(state, channel_id).await;
         }
 
         ClientMessage::Authenticate { .. } => { /* bereits beim Upgrade authentifiziert */ }

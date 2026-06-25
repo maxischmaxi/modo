@@ -1,0 +1,28 @@
+# LiveKit-SFU-Konfiguration für das modo-Self-Hosting-Setup.
+#
+# Die API-Keys werden über die Umgebungsvariable LIVEKIT_KEYS aus
+# docker-compose.yml injiziert (Format "KEY: SECRET") und MÜSSEN mit den
+# MODO_LIVEKIT_API_KEY / MODO_LIVEKIT_API_SECRET des modo-Servers übereinstimmen.
+# Für die Produktion eigene, zufällige Werte setzen (Secret >= 32 Zeichen).
+
+port: 7880
+
+rtc:
+  # TCP-Fallback (für restriktive Netze, in denen UDP blockiert ist).
+  tcp_port: 7881
+  # UDP-Medien-Range — muss mit der in docker-compose.yml veröffentlichten Range
+  # übereinstimmen und in der Host-Firewall offen sein.
+  port_range_start: 50000
+  port_range_end: 50100
+  # Hinter NAT die öffentliche IP automatisch ermitteln. In strikten
+  # NAT/Firewall-Umgebungen zusätzlich einen TURN-Server (coturn) einrichten.
+  use_external_ip: true
+
+# Optional: eingebauter TURN-Server (TLS) für besonders restriktive Clients.
+# turn:
+#   enabled: true
+#   tls_port: 5349
+#   domain: livekit.example.com
+
+logging:
+  level: info

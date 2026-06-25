@@ -8,6 +8,7 @@
 //! und die Text-Methoden des [`Renderer`]-Traits.
 
 pub mod app;
+mod audio;
 pub mod backend;
 pub mod geometry;
 pub mod highlight;
@@ -30,5 +31,5 @@ pub use theme::{
 pub use richtext::{build_message, measure_message, CodeRegion, MessageLayout, MsgTheme};
 pub use ui::{
     composer_content_height, draw_tooltips, Composer, ComposerAction, Dialog, DialogResponse,
-    DragState, Id, TextField, Theme, Ui, UiState,
+    DragState, Id, ItemStatus, TextField, Theme, Ui, UiState,
 };

@@ -82,6 +82,9 @@ pub struct Decoration {
     pub w: f32,
     pub h: f32,
     pub color: Option<Color>,
+    /// Eckenradius (physische px). `0.0` → scharfkantig. Nur für `Background`
+    /// genutzt (Inline-Code-„Pills").
+    pub radius: f32,
 }
 
 /// Das Rechteck eines Spans innerhalb des umbrochenen Blocks (logische Pixel,
@@ -209,6 +212,25 @@ pub trait Renderer {
 
     /// Legt Text in die System-Zwischenablage (z. B. Copy-Button). Default no-op.
     fn set_clipboard(&mut self, _text: &str) {}
+
+    /// Lädt ein RGBA-Frame (`width`×`height`, tight gepackt) als Textur hoch und
+    /// zeichnet es seitenverhältnis-erhaltend (Letterbox) in `rect`. `key`
+    /// identifiziert den Track für Textur-Wiederverwendung, `generation` vermeidet
+    /// redundante Uploads desselben Frames. Default no-op (Backends ohne Video).
+    fn draw_video_frame(
+        &mut self,
+        _key: u64,
+        _generation: u64,
+        _rect: Rect,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) {
+    }
+
+    /// Spielt den Anruf-Klingelton im Loop (`on = true`) bzw. stoppt ihn
+    /// (`on = false`). Default no-op für Backends ohne Audio.
+    fn play_ringtone(&mut self, _on: bool) {}
 
     /// Den gezeichneten Frame anzeigen.
     fn present(&mut self);

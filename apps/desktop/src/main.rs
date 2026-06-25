@@ -10,14 +10,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use modo_client_core::{ClientCore, Command, CoreEvent};
+use modo_client_media::{MediaCommand, MediaEngine, MediaEvent, ParticipantInfo, VideoFrameBuffer};
 use modo_client_platform::{
     clear_refresh_token, load_prefs, load_refresh_token, load_servers, open_url, save_prefs,
     save_refresh_token, upsert_server, ServerEntry, UiPrefs,
 };
 use modo_client_ui::{
     build_message, build_tokens, composer_content_height, draw_tooltips, Appearance, App, Composer,
-    Cursor, Dialog, DragState, EffectiveMode, Fill, FontChoice, FrameInput, Highlighter, Icon, Key,
-    MessageLayout, Mode, MsgTheme, Rect, Renderer, Scheme, TextField, Typography, Ui, UiState,
+    Cursor, Dialog, DragState, EffectiveMode, Fill, FontChoice, FrameInput, Highlighter, Icon,
+    ItemStatus, Key, MessageLayout, Mode, MsgTheme, Rect, Renderer, Scheme, TextField, Typography,
+    Ui, UiState,
 };
 use modo_protocol::{
     ChannelDto, ChannelId, ChannelKind, ChannelMemberDto, MessageDto, MessageId, UserDto, UserId,
@@ -39,7 +41,26 @@ const TOOLBAR_H: f32 = 30.0;
 /// Maximale Zeilenzahl, bevor der Composer intern scrollt.
 const COMPOSER_MAX_LINES: usize = 8;
 const PAD_X: f32 = 16.0;
-const ROW_GAP: f32 = 10.0;
+/// Luft über dem ersten / unter dem letzten Nachrichten-Block.
+const LIST_TOP_PAD: f32 = 8.0;
+const LIST_BOTTOM_PAD: f32 = 12.0;
+/// Abstand über einem neuen Autor-/Zeit-Block (Slack-Gruppierung).
+const GROUP_GAP: f32 = 16.0;
+/// Abstand über einer enggestapelten Folgenachricht derselben Gruppe.
+const STACK_GAP: f32 = 3.0;
+/// Abstand zwischen Autorzeile und Nachrichtenkörper.
+const HEADER_GAP: f32 = 2.0;
+/// Nachrichten desselben Autors innerhalb dieser Spanne werden gruppiert.
+const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// Maße des Tages-Separators (Linie mit zentrierter Datums-Badge).
+const DAY_SEP_TOP_GAP: f32 = 14.0;
+const DAY_SEP_H: f32 = 24.0;
+const DAY_SEP_BELOW: f32 = 10.0;
+/// Auto-hide-Scrollbar (dünner, ziehbarer Thumb am rechten Rand).
+const SB_W: f32 = 6.0;
+const SB_MARGIN: f32 = 3.0;
+const SB_MIN_THUMB: f32 = 28.0;
+const SB_FADE: f32 = 0.8;
 const COMPOSER_ID: u64 = 5000;
 /// ID-Basis der Toolbar-Buttons (5100..5110).
 const TOOLBAR_ID: u64 = 5100;
@@ -72,6 +93,23 @@ const SETTINGS_MODE_ID: u64 = 7430;
 /// ID-Basis der Farbschema-Swatches (7440..).
 const SETTINGS_SCHEME_ID: u64 = 7440;
 const FORM_W: f32 = 380.0;
+
+/// Höhe des „Anruf beitreten"-Banners über der Composer-Region.
+const CALL_BANNER_H: f32 = 40.0;
+/// Anruf-Buttons im Main-Header (Audio/Video starten).
+const CALL_AUDIO_ID: u64 = 8100;
+const CALL_VIDEO_ID: u64 = 8101;
+/// „Beitreten"-Button im Anruf-Banner.
+const JOIN_CALL_ID: u64 = 8102;
+/// Steuer-Buttons der aktiven Anruf-Ansicht (Mute / Kamera / Auflegen).
+const CALL_MIC_ID: u64 = 8110;
+const CALL_CAM_ID: u64 = 8111;
+const CALL_HANGUP_ID: u64 = 8112;
+/// Buttons des eingehenden-Anruf-Dialogs (Annehmen / Ablehnen).
+const INCOMING_ACCEPT_ID: u64 = 7600;
+const INCOMING_DECLINE_ID: u64 = 7601;
+/// Sekunden, nach denen ein unbeantworteter eingehender Anruf verstummt.
+const INCOMING_TIMEOUT_SECS: f32 = 35.0;
 
 fn clamp_sidebar(w: f32) -> f32 {
     w.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
@@ -146,6 +184,16 @@ impl SettingsTab {
 struct Layout {
     width: f32,
     offsets: Vec<f32>,
+    /// Render-Hinweise pro Nachricht (parallel zu `messages`).
+    rows: Vec<RowMeta>,
+}
+
+/// Pro-Nachricht-Hinweise aus dem Layout-Pass für den Draw-Pass.
+struct RowMeta {
+    /// Erste Nachricht einer Autor-/Zeit-Gruppe → Autorzeile (Name + Uhrzeit) zeichnen.
+    group_start: bool,
+    /// Beschriftung eines Tages-Separators über dieser Nachricht (sonst `None`).
+    day_label: Option<String>,
 }
 
 /// Ein geshaptes Nachrichten-Layout plus Staleness-Marker des Bodys (erkennt
@@ -164,6 +212,14 @@ fn body_hash(body: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut h);
+    h.finish()
+}
+
+/// Stabiler Textur-Schlüssel je Teilnehmer-Identity (für `draw_video_frame`).
+fn identity_key(identity: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    identity.hash(&mut h);
     h.finish()
 }
 
@@ -199,6 +255,58 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Deutsche Wochentags-/Monatsnamen für Tages-Separatoren (1-basiert indexiert).
+const WEEKDAYS_DE: [&str; 7] = [
+    "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag",
+];
+const MONTHS_DE: [&str; 12] = [
+    "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober",
+    "November", "Dezember",
+];
+
+/// Die lokale Zeitzone, einmalig ermittelt und prozessweit zwischengespeichert
+/// (der OS-Lookup ist vergleichsweise teuer und wird je Frame/Nachricht gebraucht).
+fn system_tz() -> jiff::tz::TimeZone {
+    use std::sync::OnceLock;
+    static TZ: OnceLock<jiff::tz::TimeZone> = OnceLock::new();
+    TZ.get_or_init(jiff::tz::TimeZone::system).clone()
+}
+
+/// Unix-Millisekunden → zonenbehafteter Zeitpunkt in der **lokalen** Zeitzone.
+fn local_zoned(ms: i64) -> jiff::Zoned {
+    jiff::Timestamp::from_millisecond(ms)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(system_tz())
+}
+
+/// Lokale Uhrzeit `HH:MM` eines Zeitstempels.
+fn fmt_time(ms: i64) -> String {
+    let z = local_zoned(ms);
+    format!("{:02}:{:02}", z.hour(), z.minute())
+}
+
+/// Liegen zwei Zeitstempel auf demselben lokalen Kalendertag?
+fn same_local_day(a: i64, b: i64) -> bool {
+    local_zoned(a).date() == local_zoned(b).date()
+}
+
+/// Beschriftung eines Tages-Separators relativ zu `now_ms`: „Heute" / „Gestern"
+/// / „Mittwoch, 25. Juni 2026".
+fn day_label(ms: i64, now_ms: i64) -> String {
+    if same_local_day(ms, now_ms) {
+        "Heute".to_string()
+    } else if same_local_day(ms, now_ms - 86_400_000) {
+        "Gestern".to_string()
+    } else {
+        let z = local_zoned(ms);
+        let wd = z.weekday().to_monday_one_offset() as usize;
+        let mo = z.month() as usize;
+        let wname = WEEKDAYS_DE.get(wd.wrapping_sub(1)).copied().unwrap_or("");
+        let mname = MONTHS_DE.get(mo.wrapping_sub(1)).copied().unwrap_or("");
+        format!("{wname}, {}. {mname} {}", z.day(), z.year())
+    }
 }
 
 /// Zustellphase einer optimistisch eingefügten eigenen Nachricht.
@@ -273,6 +381,24 @@ impl PendingMsg {
     }
 }
 
+/// Eigener aktiver Call (verbunden mit LiveKit). `None` = in keinem Call.
+struct ActiveCall {
+    channel_id: ChannelId,
+    mic_enabled: bool,
+    camera_enabled: bool,
+    /// Entfernte Teilnehmer (von der Media-Engine, für Kacheln/Indikatoren).
+    participants: Vec<ParticipantInfo>,
+}
+
+/// Eingehender, noch nicht angenommener DM-Anruf (klingelt).
+struct IncomingCall {
+    channel_id: ChannelId,
+    from_name: String,
+    video: bool,
+    /// `call_anim_t` beim Eintreffen (für den Timeout).
+    since: f32,
+}
+
 struct DesktopApp {
     core: ClientCore,
     ui_state: UiState,
@@ -330,6 +456,10 @@ struct DesktopApp {
     dirty: bool,
     scroll: f32,
     stick_bottom: bool,
+    /// Sichtbarkeit der Auto-hide-Scrollbar (0 = aus, 1 = voll).
+    sb_alpha: f32,
+    /// Aktiver Scrollbar-Drag: Greif-Offset der Maus innerhalb des Thumbs.
+    sb_drag: Option<f32>,
     /// Per Drag verstellbare Breite der Channel-Sidebar (logische px).
     sidebar_w: f32,
     /// Auf-/Zuklapp-Zustand der beiden Sidebar-Gruppen (in `prefs.json` gemerkt).
@@ -355,6 +485,24 @@ struct DesktopApp {
     /// Wurde das Erscheinungsbild bereits in den Renderer übertragen? (Einmalig
     /// im ersten Frame, da der Renderer dort erstmals verfügbar ist.)
     appearance_applied: bool,
+
+    // --- Sprach-/Video-Anrufe ---
+    /// Media-Engine (LiveKit) — Audio-Transport + Empfang von Video-Frames.
+    media: MediaEngine,
+    /// Geteilter Frame-Puffer der Media-Engine (Video-Kacheln lesen hier).
+    media_frames: VideoFrameBuffer,
+    /// Eigener aktiver Call.
+    active_call: Option<ActiveCall>,
+    /// Eingehender, klingelnder DM-Anruf.
+    incoming_call: Option<IncomingCall>,
+    /// Zeit-Akkumulator für Puls-/Klingel-/Timeout-Timing (Sekunden).
+    call_anim_t: f32,
+    /// Instanzweite Presence: User, die gerade in irgendeinem Call sind ("busy").
+    busy_users: HashSet<UserId>,
+    /// Pro Channel/DM mit laufendem Call: Teilnehmerzahl (Banner + Sidebar-Icon).
+    channel_calls: HashMap<ChannelId, u32>,
+    /// Aufgelöster DM-Partner je DM-Channel (für busy-Anzeige & „nicht anrufbar").
+    dm_partner: HashMap<ChannelId, UserId>,
 
     fps_ema: f32,
 }
@@ -393,6 +541,8 @@ impl DesktopApp {
                 base: prefs.font_base_size.unwrap_or(15.0).clamp(11.0, 24.0),
             },
         };
+        let media = MediaEngine::new();
+        let media_frames = media.frames();
         let mut app = Self {
             core: ClientCore::new(),
             ui_state: UiState::default(),
@@ -426,10 +576,13 @@ impl DesktopApp {
             layout: Layout {
                 width: -1.0,
                 offsets: Vec::new(),
+                rows: Vec::new(),
             },
             dirty: true,
             scroll: 0.0,
             stick_bottom: true,
+            sb_alpha: 0.0,
+            sb_drag: None,
             sidebar_w,
             channels_collapsed,
             dms_collapsed,
@@ -445,6 +598,14 @@ impl DesktopApp {
             appearance,
             settings_tab: SettingsTab::Appearance,
             appearance_applied: false,
+            media,
+            media_frames,
+            active_call: None,
+            incoming_call: None,
+            call_anim_t: 0.0,
+            busy_users: HashSet::new(),
+            channel_calls: HashMap::new(),
+            dm_partner: HashMap::new(),
             fps_ema: 0.0,
         };
 
@@ -721,6 +882,18 @@ impl DesktopApp {
                     channel_id,
                     members,
                 } => {
+                    // DM-Partner merken (für busy-Anzeige & „nicht anrufbar").
+                    let is_dm = self
+                        .channels
+                        .iter()
+                        .any(|c| c.id == channel_id && c.kind == ChannelKind::Dm);
+                    if is_dm {
+                        if let Some(partner) =
+                            members.iter().map(|m| m.user.id).find(|id| Some(*id) != self.my_id)
+                        {
+                            self.dm_partner.insert(channel_id, partner);
+                        }
+                    }
                     if self.current == Some(channel_id) {
                         self.members = members;
                     }
@@ -836,11 +1009,140 @@ impl DesktopApp {
                         self.dirty = true;
                     }
                 }
+                CoreEvent::PresenceChanged { user_id, in_call } => {
+                    if in_call {
+                        self.busy_users.insert(user_id);
+                    } else {
+                        self.busy_users.remove(&user_id);
+                    }
+                }
+                CoreEvent::ChannelCallState {
+                    channel_id,
+                    active,
+                    participant_count,
+                } => {
+                    if active {
+                        self.channel_calls.insert(channel_id, participant_count);
+                    } else {
+                        self.channel_calls.remove(&channel_id);
+                        // Lief hier mein eigener Call? Dann wurde er entfernt beendet.
+                        if self.active_call.as_ref().map(|c| c.channel_id) == Some(channel_id) {
+                            self.hangup_local();
+                        }
+                        // Klingelte es für diesen Channel? Anruf wurde abgebrochen.
+                        if self.incoming_call.as_ref().map(|c| c.channel_id) == Some(channel_id) {
+                            self.incoming_call = None;
+                        }
+                    }
+                }
+                CoreEvent::IncomingCall {
+                    channel_id,
+                    from_user_id,
+                    video,
+                } => {
+                    // Nicht klingeln, wenn ich bereits in einem Call bin.
+                    if self.active_call.is_none() {
+                        let from_name = self.user_label(from_user_id);
+                        self.incoming_call = Some(IncomingCall {
+                            channel_id,
+                            from_name,
+                            video,
+                            since: self.call_anim_t,
+                        });
+                    }
+                }
+                CoreEvent::CallTokenReady {
+                    channel_id,
+                    livekit_url,
+                    token,
+                    video,
+                } => {
+                    self.incoming_call = None;
+                    self.media.send(MediaCommand::Connect {
+                        url: livekit_url,
+                        token,
+                        video,
+                    });
+                    self.active_call = Some(ActiveCall {
+                        channel_id,
+                        mic_enabled: true,
+                        camera_enabled: video,
+                        participants: Vec::new(),
+                    });
+                }
+                CoreEvent::CallTokenFailed { channel_id, error } => {
+                    self.status = error;
+                    self.is_error = true;
+                    if self.incoming_call.as_ref().map(|c| c.channel_id) == Some(channel_id) {
+                        self.incoming_call = None;
+                    }
+                }
                 CoreEvent::Error(e) => {
                     self.status = e;
                     self.is_error = true;
                 }
             }
+        }
+    }
+
+    /// Liest die Media-Engine-Events (Teilnehmer, Verbindungsstatus) und spiegelt
+    /// sie in den aktiven Call.
+    fn apply_media_events(&mut self) {
+        for ev in self.media.poll_events() {
+            match ev {
+                MediaEvent::Participants(list) => {
+                    if let Some(call) = self.active_call.as_mut() {
+                        call.participants = list;
+                    }
+                }
+                MediaEvent::Disconnected | MediaEvent::Failed(_) => {
+                    self.active_call = None;
+                }
+                MediaEvent::Connected => {}
+            }
+        }
+    }
+
+    /// Anzeigename eines Nutzers (aus der geladenen Nutzerliste, sonst gekürzte ID).
+    fn user_label(&self, user_id: UserId) -> String {
+        if let Some(u) = self.users.iter().find(|u| u.id == user_id) {
+            u.display_name.clone().unwrap_or_else(|| u.username.clone())
+        } else {
+            user_id.to_string()[..8].to_string()
+        }
+    }
+
+    /// Beendet den eigenen Call **lokal** (Media trennen, Zustand löschen) — ohne
+    /// erneutes Signal an den Server (z. B. wenn der Server den Call beendet hat).
+    fn hangup_local(&mut self) {
+        self.media.send(MediaCommand::Disconnect);
+        self.active_call = None;
+    }
+
+    /// Startet/betritt einen Call im aktuellen Channel bzw. einer DM (Token-Anfrage).
+    fn start_call(&mut self, channel_id: ChannelId, video: bool) {
+        if self.active_call.is_some() {
+            return;
+        }
+        // „Nicht anrufbar": DM-Partner ist bereits in einem Gespräch (der Server
+        // lehnt es ohnehin ab — hier nur die sofortige UI-Rückmeldung).
+        if let Some(partner) = self.dm_partner.get(&channel_id) {
+            if self.busy_users.contains(partner) {
+                self.status = "Teilnehmer ist gerade in einem Gespräch".to_string();
+                self.is_error = true;
+                return;
+            }
+        }
+        self.core.dispatch(Command::StartCall { channel_id, video });
+    }
+
+    /// Verlässt den aktiven Call (Media trennen + Server-Signal).
+    fn hangup(&mut self) {
+        if let Some(call) = self.active_call.take() {
+            self.media.send(MediaCommand::Disconnect);
+            self.core.dispatch(Command::LeaveCall {
+                channel_id: call.channel_id,
+            });
         }
     }
 
@@ -897,14 +1199,32 @@ impl DesktopApp {
             link: tk.link,
             code_text: tk.code_text,
             code_bg: tk.code_bg,
+            code_border: tk.code_border,
             inline_code_bg: tk.inline_code_bg,
             quote_bar: tk.quote_bar,
             divider: tk.divider,
         };
+        let now = now_millis();
         let mut offsets = Vec::with_capacity(self.messages.len() + 1);
-        let mut y = 0.0;
+        let mut rows = Vec::with_capacity(self.messages.len());
+        let mut y = LIST_TOP_PAD;
+        let mut prev: Option<&MessageDto> = None;
         for m in &self.messages {
+            // Gruppen-/Tagesgrenze: neuer Tag → Separator + neue Gruppe; sonst
+            // gruppieren, solange derselbe Autor innerhalb des Zeitfensters schreibt.
+            let new_day = prev.is_none_or(|p| !same_local_day(p.created_at, m.created_at));
+            let (group_start, day_label_opt) = if new_day {
+                y += DAY_SEP_TOP_GAP + DAY_SEP_H + DAY_SEP_BELOW;
+                (true, Some(day_label(m.created_at, now)))
+            } else {
+                let same_author = prev.map(|p| p.author_id) == Some(m.author_id);
+                let close = prev.is_some_and(|p| m.created_at - p.created_at <= GROUP_WINDOW_MS);
+                let group_start = !(same_author && close);
+                y += if group_start { GROUP_GAP } else { STACK_GAP };
+                (group_start, None)
+            };
             offsets.push(y);
+
             let bh = body_hash(&m.body);
             // Treffer im Memo (gleiche ID, unveränderter Body)? Dann nur die Höhe lesen.
             let cached_h = match self.msg_layouts.get(&m.id) {
@@ -921,12 +1241,19 @@ impl DesktopApp {
                     h
                 }
             };
-            y += author_h + height + ROW_GAP;
+            let header_h = if group_start { author_h + HEADER_GAP } else { 0.0 };
+            y += header_h + height;
+            rows.push(RowMeta {
+                group_start,
+                day_label: day_label_opt,
+            });
+            prev = Some(m);
         }
-        offsets.push(y);
+        offsets.push(y + LIST_BOTTOM_PAD);
         self.layout = Layout {
             width: wrap_w,
             offsets,
+            rows,
         };
         self.dirty = false;
     }
@@ -1198,6 +1525,13 @@ impl DesktopApp {
         if !self.pending.is_empty() {
             self.pending.retain(|_, p| !p.tick(input.dt));
         }
+        // Anruf-Timer (Puls, Klingel-Timeout) fortschreiben.
+        self.call_anim_t += input.dt;
+        if let Some(inc) = &self.incoming_call {
+            if self.call_anim_t - inc.since > INCOMING_TIMEOUT_SECS {
+                self.incoming_call = None;
+            }
+        }
         let content_x = RAIL_W + self.sidebar_w;
         let wrap_w = (vw - content_x - PAD_X * 2.0).max(40.0);
 
@@ -1261,7 +1595,22 @@ impl DesktopApp {
         // --- Nachrichtenliste (variable Höhen) ---
         self.ensure_layout(r, wrap_w);
         let list_top = HEADER_H;
-        let list_bottom = vh - composer_region_h;
+        // Oberkante der festen Composer-Region (unverändert am unteren Rand).
+        let toolbar_top = vh - composer_region_h;
+        // „Anruf beitreten"-Banner: nur in einem **Channel** (nicht DM) mit
+        // laufendem Call, in dem ich nicht selbst stecke. DM-Calls klingeln und
+        // zeigen den Annehmen/Ablehnen-Dialog statt eines Banners.
+        let call_banner = self.current.is_some_and(|id| {
+            self.channel_calls.contains_key(&id)
+                && self.active_call.as_ref().map(|c| c.channel_id) != Some(id)
+                && self
+                    .channels
+                    .iter()
+                    .any(|c| c.id == id && c.kind == ChannelKind::Channel)
+        });
+        let banner_h = if call_banner { CALL_BANNER_H } else { 0.0 };
+        // Die Nachrichtenliste rückt um die Bannerhöhe nach oben.
+        let list_bottom = toolbar_top - banner_h;
         let list_h = (list_bottom - list_top).max(0.0);
         let total = self.layout.offsets.last().copied().unwrap_or(0.0);
         let max_scroll = (total - list_h).max(0.0);
@@ -1285,6 +1634,38 @@ impl DesktopApp {
             self.scroll = (self.scroll - input.scroll_y * 60.0).clamp(0.0, max_scroll);
         }
         self.scroll = self.scroll.clamp(0.0, max_scroll);
+
+        // --- Auto-hide-Scrollbar: Sichtbarkeit + Thumb-Drag ---
+        if max_scroll > 0.0 && self.overlay == Overlay::None {
+            let thumb_h = (list_h / total * list_h).clamp(SB_MIN_THUMB, list_h);
+            let travel = (list_h - thumb_h).max(0.0);
+            let thumb_y = list_top + self.scroll / max_scroll * travel;
+            let thumb_rect = Rect::new(vw - SB_W - SB_MARGIN, thumb_y, SB_W, thumb_h);
+            if input.mouse_pressed && thumb_rect.contains(input.mouse.0, input.mouse.1) {
+                self.sb_drag = Some(input.mouse.1 - thumb_y);
+            }
+            if let Some(grab) = self.sb_drag {
+                if input.mouse_down {
+                    let want = (input.mouse.1 - grab - list_top) / travel.max(1.0) * max_scroll;
+                    self.scroll = want.clamp(0.0, max_scroll);
+                } else {
+                    self.sb_drag = None;
+                }
+            }
+            // Sichtbar bei Scroll-Aktivität, Maus nahe dem rechten Rand oder beim Drag;
+            // sonst über `SB_FADE` ausblenden.
+            let near = input.mouse.1 >= list_top
+                && input.mouse.1 < list_bottom
+                && input.mouse.0 >= vw - 24.0;
+            if input.scroll_y != 0.0 || near || self.sb_drag.is_some() {
+                self.sb_alpha = 1.0;
+            } else {
+                self.sb_alpha = (self.sb_alpha - input.dt / SB_FADE).max(0.0);
+            }
+        } else {
+            self.sb_drag = None;
+            self.sb_alpha = 0.0;
+        }
 
         // Nahe am oberen Rand eines überlaufenden Verlaufs → ältere Nachrichten vom
         // Server nachladen (einmal pro Seite, via `older_loading` entprellt).
@@ -1317,40 +1698,97 @@ impl DesktopApp {
         let mut link_hover: Option<String> = None;
         let mut copy_hover = false;
         let mut copy_click: Option<(MessageId, usize, String)> = None;
-        let modal = self.overlay != Overlay::None;
+        // Ein klingelnder Anruf ist ebenfalls modal (blockiert den Chat dahinter).
+        let modal = self.overlay != Overlay::None || self.incoming_call.is_some();
         let in_list = |my: f32| my >= list_top && my < list_bottom;
         r.set_clip(Some(Rect::new(content_x, list_top, vw - content_x, list_h)));
         for i in first..last {
             let top = list_top + self.layout.offsets[i] - self.scroll;
             let m = &self.messages[i];
             let mid = m.id;
+            let row = &self.layout.rows[i];
+            let group_start = row.group_start;
             let ax = content_x + PAD_X;
             let mine = Some(m.author_id) == self.my_id;
-            let label = self.author_label(m);
-            let suffix = if m.edited_at.is_some() {
-                "  (bearbeitet)"
-            } else {
-                ""
-            };
+            let tiny_dy = (author_h - r.line_height(typo.tiny())) * 0.5;
+
+            // --- Tages-Separator über dieser Nachricht: Hairline + zentrierte Badge ---
+            if let Some(date) = &row.day_label {
+                let cy = (top - DAY_SEP_BELOW - DAY_SEP_H * 0.5).round();
+                let x1 = (vw - PAD_X).max(ax);
+                r.fill_rect(Rect::new(ax, cy, (x1 - ax).max(0.0), 1.0), tk.divider);
+                let lw = r.measure_text(date, typo.tiny(), None).0;
+                let bw = lw + 20.0;
+                let bh = DAY_SEP_H - 6.0;
+                let bx = (content_x + (vw - content_x - bw) * 0.5).round();
+                let by = (cy - bh * 0.5).round();
+                // 1px-Rahmen: border-Pill unten, bg_app-Pill 1px eingerückt darüber.
+                r.fill_round_rect(Rect::new(bx, by, bw, bh), bh * 0.5, tk.border);
+                r.fill_round_rect(
+                    Rect::new(bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0),
+                    (bh * 0.5 - 1.0).max(0.0),
+                    tk.bg_app,
+                );
+                let ty = (by + (bh - r.line_height(typo.tiny())) * 0.5).round();
+                r.draw_text(
+                    date,
+                    ((bx + (bw - lw) * 0.5).round(), ty),
+                    typo.tiny(),
+                    tk.text_muted,
+                    None,
+                );
+            }
+
+            // Gecachtes Layout + Body-Höhe (für Hover-Band und Zeichnen).
+            let cached = self.msg_layouts.get(&mid);
+            let body_h = cached.map(|c| c.ml.height).unwrap_or(0.0);
+            let header_h = if group_start { author_h + HEADER_GAP } else { 0.0 };
+            let content_h = header_h + body_h;
+
+            // --- Hover-Band (volle Breite, dezent) hinter dem Inhalt ---
+            let row_rect = Rect::new(content_x, top - 2.0, (vw - content_x).max(0.0), content_h + 4.0);
+            let row_hover =
+                !modal && in_list(input.mouse.1) && row_rect.contains(input.mouse.0, input.mouse.1);
+            if row_hover {
+                r.fill_rect(row_rect, tk.item_hover);
+            }
+
             // Optimistisch gesendete Nachrichten gedimmt zeichnen, bis bestätigt.
             let (opacity, failed) = match self.pending.get(&mid) {
                 Some(p) => (p.opacity, p.phase == SendPhase::Failed),
                 None => (1.0, false),
             };
             r.set_opacity(opacity);
-            r.draw_text(
-                &format!("{label}{suffix}"),
-                (ax, top + 4.0),
-                font,
-                if mine { tk.text_mine } else { tk.text_author },
-                None,
-            );
-            let body_origin = (ax, top + 4.0 + author_h);
+
+            // Autorzeile (Name + Uhrzeit) nur am Gruppenkopf — sonst eng gestapelt.
+            let mut info_x = ax;
+            if group_start {
+                let suffix = if m.edited_at.is_some() {
+                    "  (bearbeitet)"
+                } else {
+                    ""
+                };
+                let head = format!("{}{suffix}", self.author_label(m));
+                r.draw_text(
+                    &head,
+                    (ax, top),
+                    font,
+                    if mine { tk.text_mine } else { tk.text_author },
+                    None,
+                );
+                let hw = r.measure_text(&head, font, None).0;
+                let time = fmt_time(m.created_at);
+                let tx = ax + hw + 8.0;
+                r.draw_text(&time, (tx, top + tiny_dy), typo.tiny(), tk.text_muted, None);
+                info_x = tx + r.measure_text(&time, typo.tiny(), None).0 + 8.0;
+            }
+
+            let body_origin = (ax, top + header_h);
             // Welcher Block dieser Nachricht zeigt gerade „Kopiert"?
             let feedback_block = self
                 .copy_feedback
                 .and_then(|(fid, bi, _)| (fid == mid).then_some(bi));
-            if let Some(c) = self.msg_layouts.get(&mid) {
+            if let Some(c) = cached {
                 let ml = &c.ml;
                 ml.draw(body_origin, r);
 
@@ -1391,21 +1829,45 @@ impl DesktopApp {
                     }
                 }
             }
-            // Opacity zurücksetzen; Fehler-Hinweis voll deckend hinter dem Label.
+            // Opacity zurücksetzen; Zusatz-Infos voll deckend.
             r.set_opacity(1.0);
             if failed {
-                let lbl = format!("{label}{suffix}");
-                let lw = r.measure_text(&lbl, font, None).0;
+                let hint = "· nicht zugestellt";
+                let (hx, hy) = if group_start {
+                    (info_x, top + tiny_dy)
+                } else {
+                    let hw = r.measure_text(hint, typo.tiny(), None).0;
+                    ((vw - PAD_X - hw).max(ax), top + tiny_dy)
+                };
+                r.draw_text(hint, (hx, hy), typo.tiny(), tk.text_error, None);
+            } else if row_hover && !group_start {
+                // Uhrzeit einer Folgenachricht beim Hover (rechtsbündig).
+                let time = fmt_time(m.created_at);
+                let tw = r.measure_text(&time, typo.micro(), None).0;
                 r.draw_text(
-                    "· nicht zugestellt",
-                    (ax + lw + 8.0, top + 4.0),
-                    typo.tiny(),
-                    tk.text_error,
+                    &time,
+                    ((vw - PAD_X - tw).max(ax), top),
+                    typo.micro(),
+                    tk.text_muted,
                     None,
                 );
             }
         }
         r.set_clip(None);
+
+        // Auto-hide-Scrollbar zeichnen (dünner, gerundeter Thumb am rechten Rand).
+        if max_scroll > 0.0 && self.sb_alpha > 0.01 {
+            let thumb_h = (list_h / total * list_h).clamp(SB_MIN_THUMB, list_h);
+            let travel = (list_h - thumb_h).max(0.0);
+            let thumb_y = list_top + self.scroll / max_scroll * travel;
+            let mut c = tk.text_muted;
+            c.a = (self.sb_alpha * 200.0) as u8;
+            r.fill_round_rect(
+                Rect::new(vw - SB_W - SB_MARGIN, thumb_y, SB_W, thumb_h),
+                SB_W * 0.5,
+                c,
+            );
+        }
 
         // Klick auf einen Copy-Button → Code in die Zwischenablage + Rückmeldung.
         if let Some((mid, bi, code)) = copy_click {
@@ -1433,6 +1895,33 @@ impl DesktopApp {
             tk.text_muted,
             None,
         );
+
+        // --- Anruf-Banner (über der Composer-Region) ---
+        if call_banner {
+            let count = self
+                .current
+                .and_then(|id| self.channel_calls.get(&id))
+                .copied()
+                .unwrap_or(0);
+            let banner_rect =
+                Rect::new(content_x + 12.0, list_bottom + 4.0, vw - content_x - 24.0, banner_h - 8.0);
+            r.fill_round_rect(banner_rect, 8.0, tk.bg_button);
+            let dot = Rect::new(
+                banner_rect.x + 12.0,
+                banner_rect.y + banner_rect.h * 0.5 - 4.0,
+                8.0,
+                8.0,
+            );
+            r.fill_round_rect(dot, 4.0, tk.status_active);
+            let lh = r.line_height(font);
+            r.draw_text(
+                &format!("Anruf läuft · {count} Teilnehmer"),
+                (banner_rect.x + 28.0, list_bottom + (banner_h - lh) * 0.5),
+                font,
+                tk.text,
+                None,
+            );
+        }
 
         // --- Hintergrund-UI: immer zeichnen, damit der Dialog-Backdrop den
         // (abgedunkelten) Chat dahinter durchscheinen lässt. Bei offenem Dialog
@@ -1462,6 +1951,12 @@ impl DesktopApp {
             let mut add_channel = false;
             let mut show_members = false;
             let mut open_settings = false;
+            // Anruf-Aktionen (nach dem Ui-Block ausgewertet).
+            let mut start_audio = false;
+            let mut start_video = false;
+            let mut join_call = false;
+            // Pulsphase fürs grüne Call-Icon (≈0.8 Hz, framerate-unabhängig).
+            let call_pulse = (self.call_anim_t * 0.8).fract();
             // Auf-/Zuklappen der Sidebar-Gruppen (nach dem Ui-Block angewendet).
             let mut toggle_channels = false;
             let mut toggle_dms = false;
@@ -1493,6 +1988,39 @@ impl DesktopApp {
                     show_members = true;
                 }
                 ui.tooltip("Mitglieder verwalten");
+
+                // Anruf-Buttons im Header (Sprach-/Videoanruf starten/beitreten).
+                if self.current.is_some() {
+                    if ui.icon_button(
+                        CALL_VIDEO_ID,
+                        Rect::new(vw - 76.0, 8.0, 28.0, 28.0),
+                        Icon::Video,
+                    ) {
+                        start_video = true;
+                    }
+                    ui.tooltip("Videoanruf starten");
+                    if ui.icon_button(
+                        CALL_AUDIO_ID,
+                        Rect::new(vw - 112.0, 8.0, 28.0, 28.0),
+                        Icon::Phone,
+                    ) {
+                        start_audio = true;
+                    }
+                    ui.tooltip("Sprachanruf starten");
+                }
+
+                // „Beitreten"-Button im Anruf-Banner (über der Composer-Region).
+                if call_banner {
+                    let join_rect = Rect::new(
+                        vw - 122.0,
+                        list_bottom + (banner_h - 28.0) * 0.5,
+                        100.0,
+                        28.0,
+                    );
+                    if ui.button(JOIN_CALL_ID, join_rect, "Beitreten") {
+                        join_call = true;
+                    }
+                }
 
                 // Sidebar: zwei aufklappbare Gruppen — Channels und Direktnachrichten.
                 let chans: Vec<&ChannelDto> = self
@@ -1530,11 +2058,21 @@ impl DesktopApp {
                     for (idx, ch) in chans.iter().enumerate() {
                         let rect = Rect::new(group_x, y, group_w, 30.0);
                         let selected = self.current == Some(ch.id);
-                        if ui.list_item(
+                        // Grün pulsierend, wenn in diesem Channel ein Call läuft.
+                        let status = if self.channel_calls.contains_key(&ch.id) {
+                            ItemStatus::Pulse {
+                                color: tk.status_active,
+                                phase: call_pulse,
+                            }
+                        } else {
+                            ItemStatus::None
+                        };
+                        if ui.list_item_with_status(
                             1000 + idx as u64,
                             rect,
                             &format!("# {}", ch.name),
                             selected,
+                            status,
                         ) {
                             open = Some(ch.id);
                         }
@@ -1568,7 +2106,32 @@ impl DesktopApp {
                         for (idx, ch) in dms.iter().enumerate() {
                             let rect = Rect::new(group_x, y, group_w, 30.0);
                             let selected = self.current == Some(ch.id);
-                            if ui.list_item(2000 + idx as u64, rect, &ch.name, selected) {
+                            // Pulsierend grün bei laufendem Call; sonst statischer
+                            // Punkt, wenn der DM-Partner gerade in einem Call ist.
+                            let partner_busy = self
+                                .dm_partner
+                                .get(&ch.id)
+                                .map(|p| self.busy_users.contains(p))
+                                .unwrap_or(false);
+                            let status = if self.channel_calls.contains_key(&ch.id) {
+                                ItemStatus::Pulse {
+                                    color: tk.status_active,
+                                    phase: call_pulse,
+                                }
+                            } else if partner_busy {
+                                ItemStatus::Dot {
+                                    color: tk.status_active,
+                                }
+                            } else {
+                                ItemStatus::None
+                            };
+                            if ui.list_item_with_status(
+                                2000 + idx as u64,
+                                rect,
+                                &ch.name,
+                                selected,
+                                status,
+                            ) {
                                 open = Some(ch.id);
                             }
                             y += 32.0;
@@ -1584,7 +2147,7 @@ impl DesktopApp {
                 );
 
                 // --- Formatier-Toolbar (Lucide-Icons + Tooltips) ---
-                let by = list_bottom + 3.0;
+                let by = toolbar_top + 3.0;
                 let bh = 26.0;
                 let bw = 30.0;
                 let gap = 3.0;
@@ -1626,7 +2189,7 @@ impl DesktopApp {
                 // --- Composer-Karte: Eingabe + Leerzeile + Senden-Zeile ---
                 let comp_rect = Rect::new(
                     content_x + 12.0,
-                    list_bottom + TOOLBAR_H + 2.0,
+                    toolbar_top + TOOLBAR_H + 2.0,
                     comp_rect_w,
                     card_h,
                 );
@@ -1709,6 +2272,14 @@ impl DesktopApp {
             if open_settings {
                 self.open_settings();
             }
+            // Anruf starten/beitreten (Header-Buttons bzw. Banner).
+            if let Some(id) = self.current {
+                if start_audio || join_call {
+                    self.start_call(id, false);
+                } else if start_video {
+                    self.start_call(id, true);
+                }
+            }
             if let Some(id) = open {
                 if self.current != Some(id) {
                     self.open_channel(id);
@@ -1746,10 +2317,250 @@ impl DesktopApp {
             }
         }
 
+        // --- Aktive-Call-Ansicht (Kacheln + Steuerung) über dem Listenbereich ---
+        let show_call = self
+            .active_call
+            .as_ref()
+            .map(|c| Some(c.channel_id) == self.current)
+            .unwrap_or(false);
+        if show_call && !modal {
+            let region = Rect::new(
+                content_x,
+                list_top,
+                vw - content_x,
+                (list_bottom - list_top).max(0.0),
+            );
+            self.draw_active_call(input, r, region);
+        }
+
         // Modaler Dialog über dem (jetzt abgedunkelten) Chat-Hintergrund.
         if modal {
             r.set_cursor(Cursor::Arrow);
             self.draw_overlay(input, r);
+        }
+
+        // --- Eingehender-Anruf-Dialog + Klingeln (nur DM) ---
+        r.play_ringtone(self.incoming_call.is_some());
+        if self.incoming_call.is_some() {
+            self.draw_incoming_call(input, r);
+        }
+    }
+
+    /// Zeichnet die aktive-Call-Ansicht: entfernte Teilnehmer als Kacheln
+    /// (Video-Frame oder Avatar-Initiale, Sprech-/Mute-Indikatoren) plus eine
+    /// Steuerleiste (Mikro, Kamera, Auflegen).
+    fn draw_active_call(&mut self, input: &FrameInput, r: &mut dyn Renderer, region: Rect) {
+        let tk = *r.tokens();
+        let typo = *r.typography();
+        let Some(call) = self.active_call.as_ref() else {
+            return;
+        };
+        let mic_on = call.mic_enabled;
+        let cam_on = call.camera_enabled;
+        // Teilnehmer-Kacheln: ich selbst + alle entfernten.
+        let participants: Vec<ParticipantInfo> = call.participants.clone();
+
+        // Panel-Hintergrund.
+        r.fill_rect(region, tk.bg_panel);
+
+        let ctrl_h = 56.0;
+        let tiles_area = Rect::new(
+            region.x + 12.0,
+            region.y + 12.0,
+            region.w - 24.0,
+            (region.h - ctrl_h - 24.0).max(40.0),
+        );
+
+        // Kachelraster (≈ quadratisch). Selbst-Kachel zuerst.
+        let mut tiles: Vec<(String, Option<&ParticipantInfo>)> = Vec::new();
+        tiles.push(("Du".to_string(), None));
+        for p in &participants {
+            let name = if p.name.is_empty() {
+                self.user_label_from_identity(&p.identity)
+            } else {
+                p.name.clone()
+            };
+            tiles.push((name, Some(p)));
+        }
+        let n = tiles.len().max(1);
+        let cols = (n as f32).sqrt().ceil() as usize;
+        let rows = n.div_ceil(cols);
+        let gap = 8.0;
+        let tw = (tiles_area.w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let th = (tiles_area.h - gap * (rows as f32 - 1.0)) / rows as f32;
+        let mut buf: Vec<u8> = Vec::new();
+        for (i, (name, info)) in tiles.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let tile = Rect::new(
+                tiles_area.x + col as f32 * (tw + gap),
+                tiles_area.y + row as f32 * (th + gap),
+                tw.max(20.0),
+                th.max(20.0),
+            );
+            r.fill_round_rect(tile, 10.0, tk.bg_input);
+
+            let mut drew_video = false;
+            if let Some(p) = info {
+                if p.has_video {
+                    if let Some((gen, w, h)) =
+                        self.media_frames.read_latest(&p.identity, &mut buf)
+                    {
+                        let key = identity_key(&p.identity);
+                        r.draw_video_frame(key, gen, tile, w, h, &buf);
+                        drew_video = true;
+                    }
+                }
+            }
+            if !drew_video {
+                // Avatar-Initiale zentriert.
+                let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                let (iw, ih) = r.measure_text(&initial, typo.header(), None);
+                r.draw_text(
+                    &initial,
+                    (
+                        tile.x + (tile.w - iw) * 0.5,
+                        tile.y + (tile.h - ih) * 0.5 - 6.0,
+                    ),
+                    typo.header(),
+                    tk.text_muted,
+                    None,
+                );
+            }
+
+            // Sprech-Indikator: grüner Rahmen.
+            if info.map(|p| p.speaking).unwrap_or(false) {
+                let b = 2.0;
+                r.fill_rect(Rect::new(tile.x, tile.y, tile.w, b), tk.status_active);
+                r.fill_rect(Rect::new(tile.x, tile.y + tile.h - b, tile.w, b), tk.status_active);
+                r.fill_rect(Rect::new(tile.x, tile.y, b, tile.h), tk.status_active);
+                r.fill_rect(Rect::new(tile.x + tile.w - b, tile.y, b, tile.h), tk.status_active);
+            }
+
+            // Name unten links + Mute-Badge.
+            let muted = info.map(|p| p.mic_muted).unwrap_or(!mic_on && info.is_none());
+            r.draw_text(
+                name,
+                (tile.x + 8.0, tile.y + tile.h - 20.0),
+                typo.micro(),
+                tk.text,
+                None,
+            );
+            if muted {
+                r.draw_icon(
+                    Icon::MicOff,
+                    Rect::new(tile.x + tile.w - 24.0, tile.y + tile.h - 24.0, 16.0, 16.0),
+                    tk.text_muted,
+                );
+            }
+        }
+
+        // Steuerleiste (mittig unten): Mikro, Kamera, Auflegen.
+        let cy = region.y + region.h - ctrl_h + (ctrl_h - 36.0) * 0.5;
+        let cx = region.x + region.w * 0.5;
+        let (mut toggle_mic, mut toggle_cam, mut hangup) = (false, false, false);
+        {
+            let mut ui = Ui::new(r, input, &mut self.ui_state);
+            if ui.icon_button(
+                CALL_MIC_ID,
+                Rect::new(cx - 58.0, cy, 36.0, 36.0),
+                if mic_on { Icon::Mic } else { Icon::MicOff },
+            ) {
+                toggle_mic = true;
+            }
+            ui.tooltip(if mic_on { "Mikrofon aus" } else { "Mikrofon an" });
+            if ui.icon_button(
+                CALL_CAM_ID,
+                Rect::new(cx - 18.0, cy, 36.0, 36.0),
+                if cam_on { Icon::Video } else { Icon::VideoOff },
+            ) {
+                toggle_cam = true;
+            }
+            ui.tooltip(if cam_on { "Kamera aus" } else { "Kamera an" });
+            if ui.icon_button(CALL_HANGUP_ID, Rect::new(cx + 22.0, cy, 36.0, 36.0), Icon::PhoneOff) {
+                hangup = true;
+            }
+            ui.tooltip("Auflegen");
+        }
+        if toggle_mic {
+            if let Some(c) = self.active_call.as_mut() {
+                c.mic_enabled = !c.mic_enabled;
+                self.media.send(MediaCommand::SetMicEnabled(c.mic_enabled));
+            }
+        }
+        if toggle_cam {
+            if let Some(c) = self.active_call.as_mut() {
+                c.camera_enabled = !c.camera_enabled;
+                self.media.send(MediaCommand::SetCameraEnabled(c.camera_enabled));
+            }
+        }
+        if hangup {
+            self.hangup();
+        }
+    }
+
+    /// Anzeigename zu einer LiveKit-Identity (= `UserId`-String).
+    fn user_label_from_identity(&self, identity: &str) -> String {
+        identity
+            .parse::<UserId>()
+            .ok()
+            .map(|id| self.user_label(id))
+            .unwrap_or_else(|| identity.to_string())
+    }
+
+    /// Zeichnet den eingehenden-Anruf-Dialog (Annehmen/Ablehnen).
+    fn draw_incoming_call(&mut self, input: &FrameInput, r: &mut dyn Renderer) {
+        let Some(inc) = self.incoming_call.as_ref() else {
+            return;
+        };
+        let channel_id = inc.channel_id;
+        let video = inc.video;
+        let title = if video {
+            "Eingehender Videoanruf"
+        } else {
+            "Eingehender Anruf"
+        };
+        let body_text = format!("{} ruft an …", inc.from_name);
+        let text_color = r.tokens().text;
+
+        let (accept, decline);
+        {
+            let mut ui = Ui::new(r, input, &mut self.ui_state);
+            let dlg = Dialog {
+                title,
+                width: 360.0,
+                height: 170.0,
+                status: "",
+                status_error: false,
+                dismiss_on_backdrop: false,
+            };
+            let resp = ui.dialog(OVERLAY_ID, &dlg, |ui, body| {
+                ui.label((body.x, body.y + 6.0), &body_text, text_color);
+                let by = body.y + body.h - 36.0;
+                let dec = ui.button(
+                    INCOMING_DECLINE_ID,
+                    Rect::new(body.x, by, 120.0, 32.0),
+                    "Ablehnen",
+                );
+                let acc = ui.send_button(
+                    INCOMING_ACCEPT_ID,
+                    Rect::new(body.x + body.w - 130.0, by, 130.0, 32.0),
+                    "Annehmen",
+                    true,
+                );
+                (acc, dec)
+            });
+            let (acc, dec) = resp.inner;
+            accept = acc;
+            decline = dec || resp.closed;
+        }
+        if accept {
+            self.incoming_call = None;
+            self.core
+                .dispatch(Command::AcceptCall { channel_id, video });
+        } else if decline {
+            self.incoming_call = None;
+            self.core.dispatch(Command::DeclineCall { channel_id });
         }
     }
 
@@ -2000,31 +2811,45 @@ impl DesktopApp {
         let mut new_size: Option<f32> = None;
 
         let closed = {
+            // Größe responsiv zum Fenster (logische px), mit Min/Max-Grenzen.
+            // Die Dialog-Utility zentriert und klemmt zusätzlich auf Viewport−40.
+            let vw = input.viewport.0 as f32;
+            let vh = input.viewport.1 as f32;
+            // Sidebar-Breite ans breiteste Tab-Label anpassen, damit lange Labels
+            // („Nachrichten und Medien") nicht über die Tab-Leiste hinauslaufen.
+            // Misst bei der eingestellten Schriftgröße; 12px Pad links wie in
+            // `list_item`/`draw_left`, 16px Luft rechts vor dem Divider.
+            let tab_font = r.typography().body();
+            let tabbar_w = SettingsTab::ALL
+                .iter()
+                .map(|t| r.measure_text(t.label(), tab_font, None).0)
+                .fold(0.0_f32, f32::max)
+                + 12.0
+                + 16.0;
             let dlg = Dialog {
                 title: "Einstellungen",
-                width: 720.0,
-                height: 600.0,
+                width: (vw * 0.85).clamp(720.0, 1240.0),
+                height: (vh * 0.85).clamp(600.0, 860.0),
                 status: "",
                 status_error: false,
                 dismiss_on_backdrop: true,
             };
             let mut ui = Ui::new(r, input, &mut self.ui_state);
             ui.dialog(OVERLAY_ID, &dlg, |ui, body| {
-                const TABBAR_W: f32 = 210.0;
                 // --- Vertikale Tab-Leiste links ---
                 for (i, tab) in SettingsTab::ALL.iter().enumerate() {
-                    let rect = Rect::new(body.x, body.y + i as f32 * 38.0, TABBAR_W, 32.0);
+                    let rect = Rect::new(body.x, body.y + i as f32 * 38.0, tabbar_w, 32.0);
                     if ui.list_item(SETTINGS_TAB_ID + i as u64, rect, tab.label(), *tab == cur_tab) {
                         switch_tab = Some(*tab);
                     }
                 }
-                ui.divider(Rect::new(body.x + TABBAR_W + 8.0, body.y, 1.0, body.h));
+                ui.divider(Rect::new(body.x + tabbar_w + 8.0, body.y, 1.0, body.h));
 
                 // --- Inhaltsbereich rechts ---
                 let content = Rect::new(
-                    body.x + TABBAR_W + 24.0,
+                    body.x + tabbar_w + 24.0,
                     body.y,
-                    (body.w - TABBAR_W - 24.0).max(0.0),
+                    (body.w - tabbar_w - 24.0).max(0.0),
                     body.h,
                 );
                 if cur_tab != SettingsTab::Appearance {
@@ -2157,6 +2982,7 @@ impl DesktopApp {
 impl App for DesktopApp {
     fn frame(&mut self, input: &FrameInput, r: &mut dyn Renderer) -> bool {
         self.apply_events();
+        self.apply_media_events();
         // Gespeichertes Erscheinungsbild einmalig in den Renderer übertragen (hier
         // ist der Renderer erstmals verfügbar). Spätere Änderungen laufen über den
         // Settings-Dialog.

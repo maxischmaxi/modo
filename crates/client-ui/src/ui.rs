@@ -633,6 +633,17 @@ pub struct Ui<'a> {
     typo: Typography,
 }
 
+/// Optionaler Status-Indikator rechts in einem Listeneintrag (Sidebar).
+#[derive(Clone, Copy)]
+pub enum ItemStatus {
+    /// Kein Indikator (Verhalten wie `list_item`).
+    None,
+    /// Pulsierender Punkt (z. B. laufender Call). `phase` in `[0,1)`.
+    Pulse { color: Color, phase: f32 },
+    /// Statischer gefüllter Punkt (z. B. „busy"/online).
+    Dot { color: Color },
+}
+
 impl<'a> Ui<'a> {
     pub fn new(r: &'a mut dyn Renderer, input: &'a FrameInput, state: &'a mut UiState) -> Self {
         state.blink_secs += input.dt;
@@ -871,6 +882,44 @@ impl<'a> Ui<'a> {
         };
         self.draw_left(rect, label, 12.0, color);
         clicked
+    }
+
+    /// Wie [`Ui::list_item`], aber mit optionalem Status-Punkt rechts (aktiver
+    /// Call = grün pulsierend, „busy" = statischer Punkt). Additiv — bricht keine
+    /// bestehenden `list_item`-Aufrufe.
+    pub fn list_item_with_status(
+        &mut self,
+        id: Id,
+        rect: Rect,
+        label: &str,
+        selected: bool,
+        status: ItemStatus,
+    ) -> bool {
+        let clicked = self.list_item(id, rect, label, selected);
+        match status {
+            ItemStatus::None => {}
+            ItemStatus::Dot { color } => self.draw_status_dot(rect, color, 1.0),
+            ItemStatus::Pulse { color, phase } => {
+                // Ruhiger Sinus-Puls auf der Deckkraft.
+                let s = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
+                self.draw_status_dot(rect, color, 0.5 + 0.5 * s);
+            }
+        }
+        clicked
+    }
+
+    /// Zeichnet einen kleinen, runden Status-Punkt am rechten Rand von `rect`.
+    /// `intensity` (0..1) skaliert die Deckkraft (für den Puls-Effekt).
+    fn draw_status_dot(&mut self, rect: Rect, color: Color, intensity: f32) {
+        let d = 8.0;
+        let dot = Rect::new(
+            rect.x + rect.w - d - 10.0,
+            rect.y + (rect.h - d) * 0.5,
+            d,
+            d,
+        );
+        let a = (color.a as f32 * intensity.clamp(0.0, 1.0)).round() as u8;
+        self.r.fill_round_rect(dot, d * 0.5, Color { a, ..color });
     }
 
     /// Aufklappbarer Sidebar-Gruppenkopf im Slack-Stil: Chevron + dezentes Label

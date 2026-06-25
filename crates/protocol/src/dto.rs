@@ -41,6 +41,16 @@ pub enum ChannelKind {
     Dm,
 }
 
+/// Art eines Anrufs: nur Audio oder mit Video. Primär informativ (steuert das
+/// Banner-/Dialog-Icon); die LiveKit-Grants sind in beiden Fällen identisch —
+/// Video an/aus regelt der Client lokal über seine Tracks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CallMediaKind {
+    Audio,
+    Video,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChannelDto {
     pub id: ChannelId,

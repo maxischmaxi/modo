@@ -14,3 +14,15 @@
 #
 # Caddy leitet WebSocket-Upgrades (/api/v1/ws) transparent weiter — es ist keine
 # zusätzliche Konfiguration nötig.
+#
+# Sprach-/Video-Anrufe (LiveKit): Der Client braucht eine öffentlich erreichbare
+# Signaling-URL. Produktiv eine eigene Subdomain auf den LiveKit-Container
+# proxen und MODO_LIVEKIT_URL=wss://livekit.example.com setzen:
+#
+# livekit.example.com {
+# 	reverse_proxy livekit:7880
+# }
+#
+# Wichtig: Die Medien laufen NICHT über Caddy, sondern direkt über die
+# UDP-Range (50000–50100/udp) bzw. den TCP-Fallback (7881) des LiveKit-
+# Containers — diese Ports müssen in der Host-Firewall offen sein.

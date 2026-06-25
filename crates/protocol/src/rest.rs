@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::dto::{AttachmentDto, MessageDto, UserDto};
+use crate::dto::{AttachmentDto, CallMediaKind, MessageDto, UserDto};
 use crate::ids::{MessageId, UserId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,4 +102,23 @@ pub struct UploadResponse {
 pub struct ErrorBody {
     pub code: crate::error::ErrorCode,
     pub message: String,
+}
+
+/// Anfrage für ein LiveKit-Room-Token (`POST /channels/{id}/call/token`). Der
+/// Endpoint ist zugleich die autorisierte **Beitritts-Aktion**: er prüft
+/// Membership + Busy, registriert den Teilnehmer und feuert die Call-Broadcasts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallTokenRequest {
+    pub media_kind: CallMediaKind,
+}
+
+/// Antwort mit den Daten, die der Client zum LiveKit-Beitritt braucht.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallTokenResponse {
+    /// Öffentliche LiveKit-WS-URL (wss://…), zu der der Client connectet.
+    pub livekit_url: String,
+    /// Kurzlebiges Room-JWT (LiveKit AccessToken).
+    pub token: String,
+    /// Abgeleiteter Room-Name (`call-{channel_id}`).
+    pub room: String,
 }

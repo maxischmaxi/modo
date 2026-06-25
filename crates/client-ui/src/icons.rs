@@ -39,6 +39,18 @@ pub enum Icon {
     ChevronRight,
     /// Einstellungen (Zahnrad, `settings`).
     Settings,
+    /// Telefon/Anruf (`phone`).
+    Phone,
+    /// Auflegen (`phone-off`).
+    PhoneOff,
+    /// Kamera/Video (`video`).
+    Video,
+    /// Video aus (`video-off`).
+    VideoOff,
+    /// Mikrofon (`mic`).
+    Mic,
+    /// Mikrofon aus (`mic-off`).
+    MicOff,
 }
 
 impl Icon {
@@ -63,13 +75,19 @@ impl Icon {
             Icon::ChevronDown => 0xE06D,
             Icon::ChevronRight => 0xE06F,
             Icon::Settings => 0xE154,
+            Icon::Phone => 0xE133,
+            Icon::PhoneOff => 0xE138,
+            Icon::Video => 0xE1A5,
+            Icon::VideoOff => 0xE1A6,
+            Icon::Mic => 0xE118,
+            Icon::MicOff => 0xE119,
         };
         char::from_u32(cp).unwrap_or('\u{fffd}')
     }
 
     /// Alle verwendeten Icons (für Tests/Vollständigkeit).
     #[must_use]
-    pub fn all() -> [Icon; 17] {
+    pub fn all() -> [Icon; 23] {
         [
             Icon::Bold,
             Icon::Italic,
@@ -88,6 +106,12 @@ impl Icon {
             Icon::ChevronDown,
             Icon::ChevronRight,
             Icon::Settings,
+            Icon::Phone,
+            Icon::PhoneOff,
+            Icon::Video,
+            Icon::VideoOff,
+            Icon::Mic,
+            Icon::MicOff,
         ]
     }
 }

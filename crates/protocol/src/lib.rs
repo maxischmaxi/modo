@@ -12,8 +12,8 @@ pub mod message;
 pub mod rest;
 
 pub use dto::{
-    AttachmentDto, ChannelDto, ChannelKind, ChannelMemberDto, MessageDto, Millis, PresenceStatus,
-    ReactionDto, UserDto, UserRole,
+    AttachmentDto, CallMediaKind, ChannelDto, ChannelKind, ChannelMemberDto, MessageDto, Millis,
+    PresenceStatus, ReactionDto, UserDto, UserRole,
 };
 pub use error::ErrorCode;
 pub use ids::{AttachmentId, ChannelId, MessageId, SessionId, UserId};
@@ -63,6 +63,12 @@ mod tests {
             message_id: MessageId::generate(),
             emoji: "👍".to_string(),
         });
+        roundtrip_client(&ClientMessage::LeaveCall {
+            channel_id: ChannelId::generate(),
+        });
+        roundtrip_client(&ClientMessage::DeclineCall {
+            channel_id: ChannelId::generate(),
+        });
     }
 
     #[test]
@@ -77,6 +83,32 @@ mod tests {
             code: ErrorCode::UnknownType,
             message: "unbekannter Typ".to_string(),
             ref_client_msg_id: None,
+        });
+        roundtrip_server(&ServerMessage::PresenceChanged {
+            user_id: UserId::generate(),
+            status: PresenceStatus::Online,
+            last_active: 1_700_000_000_000,
+            in_call: true,
+        });
+        roundtrip_server(&ServerMessage::CallStarted {
+            channel_id: ChannelId::generate(),
+            media_kind: CallMediaKind::Video,
+            started_by: UserId::generate(),
+            participant_count: 1,
+            started_at: 1_700_000_000_000,
+        });
+        roundtrip_server(&ServerMessage::CallParticipantsChanged {
+            channel_id: ChannelId::generate(),
+            participant_count: 2,
+            participants: vec![UserId::generate(), UserId::generate()],
+        });
+        roundtrip_server(&ServerMessage::CallEnded {
+            channel_id: ChannelId::generate(),
+        });
+        roundtrip_server(&ServerMessage::IncomingCall {
+            channel_id: ChannelId::generate(),
+            from: UserId::generate(),
+            media_kind: CallMediaKind::Audio,
         });
     }
 

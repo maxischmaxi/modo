@@ -14,12 +14,15 @@ use modo_domain::Store;
 use tower_http::trace::TraceLayer;
 
 pub mod auth;
+pub mod calls;
 pub mod channels;
 pub mod config;
 pub mod dto;
 pub mod error;
 pub mod extract;
 pub mod health;
+pub mod livekit;
+pub mod presence;
 pub mod ratelimit;
 pub mod routes;
 pub mod ws;
@@ -37,6 +40,10 @@ pub struct AppState {
     pub broker: Arc<dyn Broker>,
     pub config: Arc<Config>,
     pub login_limiter: Arc<ratelimit::RateLimiter>,
+    /// In-Memory-Registry laufender Sprach-/Video-Calls (pro Channel/DM).
+    pub calls: Arc<calls::CallRegistry>,
+    /// Instanzweiter Presence- und per-User-Zustelldienst.
+    pub presence: Arc<presence::PresenceService>,
 }
 
 impl AppState {
@@ -50,6 +57,8 @@ impl AppState {
                 LOGIN_MAX_ATTEMPTS,
                 Duration::from_secs(LOGIN_WINDOW_SECS),
             )),
+            calls: Arc::new(calls::CallRegistry::new()),
+            presence: Arc::new(presence::PresenceService::new()),
         }
     }
 }
@@ -80,6 +89,7 @@ pub fn build_router(state: AppState) -> Router {
             delete(channels::remove_member),
         )
         .route("/channels/{id}/messages", get(channels::list_messages))
+        .route("/channels/{id}/call/token", post(calls::channel_call_token))
         .route("/threads/{id}", get(channels::list_thread))
         .route("/ws", get(ws::ws_handler));
 

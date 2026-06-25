@@ -11,12 +11,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use modo_protocol::rest::{
-    AddMemberRequest, CreateChannelRequest, ErrorBody, LoginRequest, MessagePage, RefreshRequest,
-    ServerInfo, SetupRequest, TokenResponse,
+    AddMemberRequest, CallTokenRequest, CallTokenResponse, CreateChannelRequest, ErrorBody,
+    LoginRequest, MessagePage, RefreshRequest, ServerInfo, SetupRequest, TokenResponse,
 };
 use modo_protocol::{
-    ChannelDto, ChannelId, ChannelMemberDto, ClientMessage, MessageId, ServerMessage, UserDto,
-    UserId,
+    CallMediaKind, ChannelDto, ChannelId, ChannelMemberDto, ClientMessage, MessageId, ServerMessage,
+    UserDto, UserId,
 };
 
 use crate::cache::CacheRequest;
@@ -228,6 +228,40 @@ impl Connection {
             .await
             .map_err(to_string)?;
         read_json(resp).await
+    }
+
+    /// Holt ein LiveKit-Room-Token (zugleich die autorisierte Beitritts-Aktion:
+    /// der Server prüft Membership/Busy und feuert die Call-Broadcasts).
+    async fn call_token(
+        &self,
+        channel_id: ChannelId,
+        video: bool,
+    ) -> Result<CallTokenResponse, String> {
+        let media_kind = if video {
+            CallMediaKind::Video
+        } else {
+            CallMediaKind::Audio
+        };
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/channels/{channel_id}/call/token",
+                self.base
+            ))
+            .bearer_auth(&self.access_token)
+            .json(&CallTokenRequest { media_kind })
+            .send()
+            .await
+            .map_err(to_string)?;
+        read_json(resp).await
+    }
+
+    fn leave_call(&self, channel_id: ChannelId) {
+        let _ = self.ws_tx.send(ClientMessage::LeaveCall { channel_id });
+    }
+
+    fn decline_call(&self, channel_id: ChannelId) {
+        let _ = self.ws_tx.send(ClientMessage::DeclineCall { channel_id });
     }
 
     fn subscribe(&self, channel_id: ChannelId) {
@@ -452,6 +486,38 @@ async fn ensure_access(
     Ok(())
 }
 
+/// Holt für `channel_id` ein LiveKit-Token (der Token-Endpoint ist zugleich die
+/// autorisierte Beitritts-Aktion) und meldet das Ergebnis als
+/// [`CoreEvent::CallTokenReady`] bzw. [`CoreEvent::CallTokenFailed`].
+async fn request_call_token(
+    conn: Option<&mut Connection>,
+    session: Option<&mut SessionState>,
+    event_tx: &Sender<CoreEvent>,
+    channel_id: ChannelId,
+    video: bool,
+) {
+    if let (Some(c), Some(s)) = (conn, session) {
+        match ensure_access(c, s, event_tx).await {
+            Ok(()) => match c.call_token(channel_id, video).await {
+                Ok(resp) => {
+                    let _ = event_tx.send(CoreEvent::CallTokenReady {
+                        channel_id,
+                        livekit_url: resp.livekit_url,
+                        token: resp.token,
+                        video,
+                    });
+                }
+                Err(error) => {
+                    let _ = event_tx.send(CoreEvent::CallTokenFailed { channel_id, error });
+                }
+            },
+            Err(error) => {
+                let _ = event_tx.send(CoreEvent::CallTokenFailed { channel_id, error });
+            }
+        }
+    }
+}
+
 /// Baut eine Verbindung auf und leitet daraus den `SessionState` (Single-Owner des
 /// Refresh-Tokens) sowie den angemeldeten Benutzer ab.
 async fn establish(
@@ -535,7 +601,47 @@ fn forward(msg: ServerMessage, event_tx: &Sender<CoreEvent>, cache_tx: &Sender<C
         ServerMessage::Error { message, .. } => {
             let _ = event_tx.send(CoreEvent::Error(message));
         }
-        // Hello/Pong/Typing/Presence/… werden (noch) nicht verarbeitet.
+        // --- Call-Signalisierung ---
+        ServerMessage::CallStarted {
+            channel_id,
+            participant_count,
+            ..
+        }
+        | ServerMessage::CallParticipantsChanged {
+            channel_id,
+            participant_count,
+            ..
+        } => {
+            let _ = event_tx.send(CoreEvent::ChannelCallState {
+                channel_id,
+                active: true,
+                participant_count,
+            });
+        }
+        ServerMessage::CallEnded { channel_id } => {
+            let _ = event_tx.send(CoreEvent::ChannelCallState {
+                channel_id,
+                active: false,
+                participant_count: 0,
+            });
+        }
+        ServerMessage::IncomingCall {
+            channel_id,
+            from,
+            media_kind,
+        } => {
+            let _ = event_tx.send(CoreEvent::IncomingCall {
+                channel_id,
+                from_user_id: from,
+                video: matches!(media_kind, CallMediaKind::Video),
+            });
+        }
+        ServerMessage::PresenceChanged {
+            user_id, in_call, ..
+        } => {
+            let _ = event_tx.send(CoreEvent::PresenceChanged { user_id, in_call });
+        }
+        // Hello/Pong/Typing/… werden (noch) nicht verarbeitet.
         _ => {}
     }
 }
@@ -861,6 +967,21 @@ pub async fn run(
                                 Err(e) => { let _ = event_tx.send(CoreEvent::Error(e)); }
                             }
                         }
+                    }
+                    Command::StartCall { channel_id, video } => {
+                        request_call_token(conn.as_mut(), session.as_mut(), &event_tx, channel_id, video).await;
+                    }
+                    Command::JoinCall { channel_id } => {
+                        request_call_token(conn.as_mut(), session.as_mut(), &event_tx, channel_id, false).await;
+                    }
+                    Command::AcceptCall { channel_id, video } => {
+                        request_call_token(conn.as_mut(), session.as_mut(), &event_tx, channel_id, video).await;
+                    }
+                    Command::DeclineCall { channel_id } => {
+                        if let Some(c) = &conn { c.decline_call(channel_id); }
+                    }
+                    Command::LeaveCall { channel_id } => {
+                        if let Some(c) = &conn { c.leave_call(channel_id); }
                     }
                     Command::Shutdown => break,
                 }

@@ -91,6 +91,21 @@ pub enum Command {
     RemoveMember { channel_id: ChannelId, user_id: UserId },
     /// Alle Workspace-Nutzer laden (für den Mitglieder-Picker).
     LoadUsers,
+
+    /// Einen Call in einem Channel/DM **starten** oder (falls schon einer läuft)
+    /// beitreten. `video` = mit Kamera. Holt ein LiveKit-Token vom Server und
+    /// meldet es via [`CoreEvent::CallTokenReady`] (die Media-Schicht verbindet
+    /// sich dann zum Raum). Der Server feuert dabei Banner-/Klingel-Broadcasts.
+    StartCall { channel_id: ChannelId, video: bool },
+    /// Einem laufenden Channel-Call **beitreten** (Banner-Klick, ohne Kamera).
+    JoinCall { channel_id: ChannelId },
+    /// Einen eingehenden DM-Call **annehmen**.
+    AcceptCall { channel_id: ChannelId, video: bool },
+    /// Einen eingehenden DM-Call **ablehnen** (benachrichtigt den Anrufer).
+    DeclineCall { channel_id: ChannelId },
+    /// Den aktiven Call **verlassen** / auflegen.
+    LeaveCall { channel_id: ChannelId },
+
     /// Netzwerk-Thread beenden.
     Shutdown,
 }
@@ -190,6 +205,39 @@ pub enum CoreEvent {
     MessageDeleted {
         message_id: MessageId,
         channel_id: ChannelId,
+    },
+    /// LiveKit-Token bereit — die Media-Schicht verbindet sich nun zum Raum.
+    /// `video` = ob mit Kamera gestartet werden soll.
+    CallTokenReady {
+        channel_id: ChannelId,
+        livekit_url: String,
+        token: String,
+        video: bool,
+    },
+    /// Token-Beschaffung fehlgeschlagen (z. B. Gegenseite besetzt → 409, oder
+    /// Anrufe deaktiviert).
+    CallTokenFailed {
+        channel_id: ChannelId,
+        error: String,
+    },
+    /// Instanzweite Presence: ein Nutzer ist gerade in **irgendeinem** Call
+    /// ("busy") bzw. wieder frei. Speist die Sidebar-Anzeige und das Anruf-Sperren.
+    PresenceChanged {
+        user_id: UserId,
+        in_call: bool,
+    },
+    /// Call-Status eines Channels/DMs (für „Anruf beitreten"-Banner + grünes
+    /// Sidebar-Icon). `active = false` bedeutet, dass der Call beendet wurde.
+    ChannelCallState {
+        channel_id: ChannelId,
+        active: bool,
+        participant_count: u32,
+    },
+    /// Eingehender DM-Call: beim Empfänger klingeln + Annehmen/Ablehnen-Dialog.
+    IncomingCall {
+        channel_id: ChannelId,
+        from_user_id: UserId,
+        video: bool,
     },
     /// Nicht-fataler Hinweis/Fehler für die UI.
     Error(String),

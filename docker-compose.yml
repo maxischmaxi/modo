@@ -11,15 +11,40 @@ services:
   modo:
     build: .
     image: modo:latest
+    depends_on:
+      - livekit
     environment:
       MODO_BIND: 0.0.0.0:8080
       MODO_DATA_DIR: /data
       MODO_PUBLIC_URL: ${MODO_PUBLIC_URL:-http://localhost}
       MODO_LOG: ${MODO_LOG:-info}
+      # Sprach-/Video-Anrufe via LiveKit. MODO_LIVEKIT_URL ist die vom **Client**
+      # erreichbare Signaling-URL (lokal: der auf dem Host veröffentlichte Port;
+      # produktiv: wss://… über die Domain). Key/Secret müssen mit livekit.yaml
+      # übereinstimmen. Fehlt einer der Werte, ist das Anruf-Feature deaktiviert.
+      MODO_LIVEKIT_URL: ${MODO_LIVEKIT_URL:-ws://localhost:7880}
+      MODO_LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-devkey}
+      MODO_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-devsecret_change_me_min_32_characters}
     volumes:
       - modo-data:/data
     expose:
       - "8080"
+    restart: unless-stopped
+
+  # LiveKit-SFU: transportiert die eigentlichen Audio-/Video-Streams. modo
+  # signalisiert nur und vergibt Room-Tokens.
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit.yaml
+    environment:
+      # Müssen mit den modo-Werten oben übereinstimmen (Format: KEY: SECRET).
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-devsecret_change_me_min_32_characters}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "7880:7880"                      # HTTP/WS-Signaling (vom Client genutzt)
+      - "7881:7881"                      # ICE/TURN über TCP (Fallback)
+      - "50000-50100:50000-50100/udp"    # RTP/RTC-Medien (UDP)
     restart: unless-stopped
 
   caddy:

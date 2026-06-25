@@ -21,6 +21,7 @@ pub struct MsgTheme {
     pub link: Color,
     pub code_text: Color,
     pub code_bg: Color,
+    pub code_border: Color,
     pub inline_code_bg: Color,
     pub quote_bar: Color,
     pub divider: Color,
@@ -28,8 +29,12 @@ pub struct MsgTheme {
 
 /// Abstände (logische px).
 const BLOCK_GAP: f32 = 6.0;
-const CODE_PAD_X: f32 = 10.0;
-const CODE_PAD_Y: f32 = 8.0;
+const CODE_PAD_X: f32 = 12.0;
+const CODE_PAD_Y: f32 = 10.0;
+/// Höhe der Code-Block-Kopfzeile (Sprach-Label links, Copy-Button rechts).
+const CODE_HEADER_H: f32 = 24.0;
+/// Abstand zwischen Kopfzeile und erster Code-Zeile.
+const CODE_TEXT_TOP: f32 = 6.0;
 /// Eckenradius des Code-Block-Hintergrunds.
 const CODE_RADIUS: f32 = 8.0;
 /// Größe des Copy-Buttons im Code-Block.
@@ -300,21 +305,62 @@ impl LayoutCtx<'_> {
         }
 
         let shaped = r.shape_inline(&spans, self.theme.font_size, Some(inner_w));
-        let block_h = shaped.height + CODE_PAD_Y * 2.0;
+        let text_top = CODE_HEADER_H + CODE_TEXT_TOP;
+        let block_h = text_top + shaped.height + CODE_PAD_Y;
+        let rect = Rect::new(x, y, avail_w, block_h);
+
+        // 1px-Rahmen: außen in der Rahmenfarbe, darüber die Füllung 1px eingerückt.
         self.ops.push(DrawOp::RoundRect {
-            rect: Rect::new(x, y, avail_w, block_h),
+            rect,
             radius: CODE_RADIUS,
+            color: self.theme.code_border,
+        });
+        self.ops.push(DrawOp::RoundRect {
+            rect: Rect::new(x + 1.0, y + 1.0, (avail_w - 2.0).max(0.0), (block_h - 2.0).max(0.0)),
+            radius: (CODE_RADIUS - 1.0).max(0.0),
             color: self.theme.code_bg,
         });
+        // Trennlinie unter der Kopfzeile.
+        self.ops.push(DrawOp::Rect {
+            rect: Rect::new(x + 1.0, y + CODE_HEADER_H, (avail_w - 2.0).max(0.0), 1.0),
+            color: self.theme.code_border,
+        });
+
+        // Sprach-Label links in der Kopfzeile (falls erkannt).
+        if let Some(lang) = lang.filter(|l| !l.trim().is_empty()) {
+            let label_size = (self.theme.font_size - 3.0).max(10.0);
+            let label = [InlineSpan::new(
+                lang.to_string(),
+                TextStyle {
+                    mono: true,
+                    color: Some(self.theme.muted),
+                    ..Default::default()
+                },
+            )];
+            let ls = r.shape_inline(&label, label_size, None);
+            let ly = y + (CODE_HEADER_H - ls.height) * 0.5;
+            self.ops.push(DrawOp::Inline {
+                shaped: ls,
+                x: x + CODE_PAD_X,
+                y: ly,
+                default_color: self.theme.muted,
+            });
+        }
+
         self.ops.push(DrawOp::Inline {
             shaped,
             x: x + CODE_PAD_X,
-            y: y + CODE_PAD_Y,
+            y: y + text_top,
             default_color: self.theme.code_text,
         });
-        // Copy-Button oben rechts (Fläche; gezeichnet/interagiert wird im Desktop).
+        // Copy-Button rechts in der Kopfzeile (Fläche; gezeichnet/interagiert im Desktop).
         self.code_regions.push(CodeRegion {
-            button: Rect::new(x + avail_w - COPY_BTN - 6.0, y + 6.0, COPY_BTN, COPY_BTN),
+            button: Rect::new(
+                x + avail_w - COPY_BTN - 6.0,
+                y + (CODE_HEADER_H - COPY_BTN) * 0.5,
+                COPY_BTN,
+                COPY_BTN,
+            ),
             code: code.to_string(),
         });
         y + block_h
